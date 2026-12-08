@@ -47,6 +47,8 @@ struct ElasticOptions {
     // runtime usage tracking and swaps (ExpertTracker): swaps_per_round 0 = off; usage_path: the per-user profile (read at start so the placement starts warm, written at the end), empty = none
     int swaps_per_round = 64;
     std::string live_policy, live_trace;
+    bool live_async_dispatch = false;
+    bool live_calibration = false;
     bool opt_cost_placement = false;          // experimental gate, off by default
     uint64_t test_pin_limit_bytes = 0;        // test hook (--test-pin-limit-mib): a pinned request above this size fails as if the driver could not pin it (0 = off)
     std::string usage_path;
@@ -76,6 +78,9 @@ public:
     bool has_ssd() const;
     bool tick(int n_tokens, cudaStream_t s, std::string& err) override;   // ExpertTracker
     bool wants_live_routes() const;
+    bool live_policy_enabled() const;
+    bool dispatch_live_layer(int layer, int n, const int* ids, const float* xr, float* gu, float* act,
+                             float* ye, cudaStream_t stream, bool& handled, std::string& err);
     bool capture_live_route(int layer, const int* ids, const float* weights, cudaStream_t stream, std::string& err);
     uint64_t pinned_bytes() const;            // pinned RAM the tier holds: the host copy of the experts plus the ring of the SSD tier
 

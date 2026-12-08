@@ -1112,8 +1112,8 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
     auto f_inject = [&](cudaStream_t st) { gpu::hc_inject(I.h, I.y, I.raw, N, c.hc, D, st); };
     std::string stage_err;   // the SSD tier's failure (f_moe cannot return one)
 #ifdef Q4LITE_HAVE_OPT_PLACEMENT
-    auto* live_tracker = N == 1 ? dynamic_cast<ElasticExperts*>(m_->tracker) : nullptr;
-    if (live_tracker && !live_tracker->wants_live_routes()) live_tracker = nullptr;
+    auto* live_tracker = (N == 1 || I.win_req) ? dynamic_cast<ElasticExperts*>(m_->tracker) : nullptr;
+    if (live_tracker && !live_tracker->live_policy_enabled()) live_tracker = nullptr;
 #endif
     auto ensure_cpu_moe = [&]() {
         if (I.cpu_moe_tried) return;
@@ -1258,7 +1258,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             gpu::route_topk(I.rlog, N, c.n_exp, c.top_k, c.norm_topk, I.ridx, I.rw, st);
         }
 #ifdef Q4LITE_HAVE_OPT_PLACEMENT
-        if (live_tracker && !live_tracker->capture_live_route(il, I.ridx, I.rw, st, stage_err)) return;
+        if (live_tracker && live_tracker->wants_live_routes() && !live_tracker->capture_live_route(il, I.ridx, I.rw, st, stage_err)) return;
 #endif
         if (m_->d_usage) elastic_count_route(I.ridx, N * c.top_k, il, c.n_exp, m_->d_usage, st);   // Q4-ELASTIC: the usage of the experts, counted on the device
         if (opt.profile) sec("router_shared");
@@ -1470,6 +1470,11 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                 moe_win_tc_done = gpu::bw_verify_moe(m_->d_sec4, m_->d_experts, il * c.n_exp, sp, I.ridx,
                                                      N, c.top_k, c.n_exp, D, c.I_moe, gu_mask,
                                                      I.xr, I.gu, I.act, I.ye, opt.device, st, dn_mask);
+            }
+#endif
+#ifdef Q4LITE_HAVE_OPT_PLACEMENT
+            if (!moe_win_tc_done && live_tracker && !q8_in && !q8_act && I.moe.q8_max == 0) {
+                if (!live_tracker->dispatch_live_layer(il, N, I.ridx, I.xr, I.gu, I.act, I.ye, st, moe_win_tc_done, stage_err)) return;
             }
 #endif
             if (!moe_win_tc_done) {
@@ -2330,7 +2335,15 @@ bool Q4Engine::forward_segments(const int* slots, const int* lens, const int* wa
 }
 
 bool Q4Engine::window_ok(int N) const {
-    if (!m_ || !p_->mix || p_->cur != 0 || !p_->graphs || N < 2 || N > opt.max_tokens || !p_->mix->window_graph_ok(N)) return false;
+    bool enable_eager_live_windows = false;
+#ifdef Q4LITE_HAVE_OPT_PLACEMENT
+    if (m_) {
+        const auto* tracker = dynamic_cast<const ElasticExperts*>(m_->tracker);
+        enable_eager_live_windows = tracker && tracker->live_policy_enabled();
+    }
+#endif
+    if (!m_ || !p_->mix || p_->cur != 0 || (!p_->graphs && !enable_eager_live_windows) ||
+        N < 2 || N > opt.max_tokens || !p_->mix->window_graph_ok(N)) return false;
     if (N <= 16) return N <= opt.logits_rows;
     return N <= 64 && m_->vhead_bp.valid() && p_->vhead_sc.arena != nullptr;
 }

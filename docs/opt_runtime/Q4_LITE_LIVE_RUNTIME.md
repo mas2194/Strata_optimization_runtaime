@@ -1,27 +1,29 @@
-# 既存Opt Runtime方策とQ4 Lite
+# Q4 LiteでOpt Runtimeを実行
 
-CUDA用の実験アダプターは `-DQ4LITE_OPT_RUNTIME=ON` でビルドする。従来の公式配布エンジンは置き換えない。RTX 4070 Ti上のテスト用バイナリは `terminal/engine/q4-opt-live/strata-q4-lite` に配置した。
+公式配布版とは別のCUDAローカルビルドで検証する。ビルド時は `-DQ4LITE_OPT_RUNTIME=ON`。このPCでは `terminal/engine/q4-opt-live/` に実行ファイル、照合済みMTPサイドカー、実ルーターから得た参照プロファイルを配置した。
 
-```sh
-python3 terminal/tools/serve_q4_opt.py --policy mpc
-python3 terminal/tools/serve_q4_opt.py --policy hybrid --memory-auto
-python3 terminal/tools/serve_q4_opt.py --draft-adapt
+```bash
+# PCのこのリポジトリ内で実行
+python3 terminal/tools/serve_q4_opt.py --all
+# AdaのネイティブEXACT経路と、物理SSD階層も明示的に試す
+python3 terminal/tools/serve_q4_opt.py --all --ada-exact --ram-budget 1536
 ```
 
-上記は同じポートを使うため、順番に実行する。検証済みMTPサイドカーはローカル実験バイナリの隣に保存している。別フォルダでは `--mtp-file` で指定できる。既定は `http://127.0.0.1:18095/`、Ctrl+Cで停止。
+ローカルURLは `http://127.0.0.1:18095/`。順番に起動し、Ctrl+Cで停止。 `--all` は、既存MPC、CPU/GPU実ディスパッチ、CUDAイベントでのPCIeステージ、メモリ配分、適応MTP、層別配置プロファイルをまとめて選ぶ。 `--policy greedy|milp|hybrid|strata_original` で別の既存方策を指定できる。確認用 `--trace FILE` は既存ファイルを上書きしない。
 
-| 機能 | 接続状況 |
+| 機能 | 実機経路・制約 |
 |---|---|
-| 既存StrataOriginal / Greedy / MILP / MPC / Hybrid | 実ルーターを1トークン解読の8回に1回観測。既存の方策実装をそのまま呼ぶ。ネイティブの入れ替え判定は止め、選択された実行可能な同サイズExpertの入れ替えとRAM先読みを実行する。 |
-| SSD先読み | 既存のSsdPrefetchGateと物理SSDリングを接続。予測候補で実際に読み込む。計算と重ねる実装ではない。 |
-| KV・MTP・Expert容量 | 既存UnifiedMemoryArbiterによる起動時選択。KV形式、MTPとその初期深さ、Expertバイト上限に反映。候補決定のtok/sは推定。ランタイム途中でKV形式は変更しない。 |
-| MTP適応 | 既存SpeculativeControllerに前要求の受理実績を入力し、次の要求の深さを変更。推奨min-pはログのみ。ライブ方策と同時にはオンにできない。 |
-| 層別配分 | `--layer-profile` に既存のルータートレースを渡すと、LayerCacheAllocatorの出力を実際の初期配置順に反映する。推定スロット数と実際のVRAM常駐は、スラブサイズが異なるため一致を保証しない。 |
-| Oracle | 未来のルートが必要なのでオフライン専用。ライブトレースを `strata_oracle_replay` に入力できる。出力速度は推定。 |
-| CPU/GPU演算の再割り当て・独自AsyncOverlapBackend/DAG・ゼロコピー交換 | 未接続。CUDAのGPU/ホスト読み取りは既存のカーネルのまま。対応しない提案はログに数える。 |
+| Greedy / MILP / MPC / Hybrid / StrataOriginal | 8 forward呼び出しごとにルーターを観測（検証窓では確定する先頭の行のみ学習）。次のサンプルまで該当Expertの指示を保持。 |
+| CPU/GPU/PCIeの再割り当て | 1–4行のfloat Expert経路。CPUはピン留めホスト上でExpert出力を実計算し、GPUは常駐またはDMAステージした重みで実行。複数トークンで同一Expertの重みを再利用。 |
+| 非同期DAG | 既存のDAGと転送チケットを計画に使用し、実際の転送はCUDA専用ストリーム、依存はExpertごとのCUDAイベントで反映。CPUとCUDAは並行。旧AsyncOverlapBackend単体の時間は合成推定であり、この実経路のタイムスタンプではない。 |
+| 所有権とコピー | Expert入れ替え時はGPU一時領域と転送イベントを使い、ホストの`memcpy`を省く。D2D、H2D、D2Hの物理移動は残るため、転送ゼロではない。 |
+| 層別配分 / SSD / メモリ | LayerCacheAllocatorの配置順、SsdPrefetchGateと実SSDリング、UnifiedMemoryArbiterによるKV・MTP・Expert容量の起動時選択。SSD読み出し完了を待つ層はあり、すべてがGPU演算に隠れるわけではない。 |
+| 適応MTP | 実際の受理率を既存SpeculativeControllerへ戻し、次の要求のドラフト深さとmin-pを適用。先頭ドラフトは常に最低1個検証し、min-pによる間引きは後続ドラフトに適用。Q4 Liteの検証はライブ方策と併用時にグラフではなくeager。 |
+| コスト校正 | 全部入りでは実CPUタスク時間と実CUDA転送イベントを既存EMA推定器に戻す。GPU内訳や待ち時間は推定値と混ぜない。 |
+| Oracle・正しさ | Oracleは未来のルートが必要なため実ルートのオフライン再生専用。NumericalParityGuardは出力検査。 |
 
-`--trace /path/to/new.jsonl` は既存ファイルを上書きしない。ログ `[opt-live]` に実際に実行した入れ替え数、RAM/SSD先読み数、未適用のCPU提案を分けて出す。公開モデル・公式エンジンのデータを変更しない。
+GPU側Q8経路、4行を超えるバッチ、Vision、Loop、DFlash2はこの実験のCPU分担の対象外。SSDを強制する設定は、ホスト常駐Expert向けの別のネイティブprefillステージと同時に有効にならない。状況に応じたオプションであり、全パスが毎回発火するものではない。
 
-## 検証
+ログ `[opt-exec]` の `cpu_pairs`、`pcie_gpu_pairs`、`dma_slabs`、`reused` が実行実績。`[opt-live]` の提案件数とは別。実際に転送されたサイズや完了を検証し、推定速度は実測に混ぜない。
 
-生成速度の計測と、Oracleや非同期バックエンドの推定値は別扱い。成立条件が重なる全機能の同時運用はまだ検証していない。既存DebugテストのMPC先読みキューとOracle基準比較は失敗し、改修で期待値や検査を緩めていない。
+Debugテストでは、既存のMPC先読みキューとOracle比較が失敗した。方策の入れ替えやテストの期待値調整で隠していない。現在のCPU経路は数値検証用のスカラー実装で、`--all` は速度を最大化する設定ではない。

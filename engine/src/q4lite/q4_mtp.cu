@@ -1659,7 +1659,7 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
     const bool use_eager = !use_graph && gpu::rdna23_mtp_on(eng_.opt.device) && eng_.eager_spec_ok(K + 1);
     if (!use_graph && !use_eager) { end = DecodeEnd::NeedPlain; return true; }
     const bool host_src = hd_ != nullptr;
-    mtp_.set_need_conf(lk_.mtp_tau > 0.0f);
+    mtp_.set_need_conf(lk_.mtp_tau > 0.0f || draft_min_p_ > 0.0f);
     // Blackwell Stage 9: enable BwGpuSuffixIndex for MTP + Suffix hybrid m=12..16 windows when m16n8k32 verify TC is active!
     const bool gpu_suf_on = !host_src && !sampled && bw::tree16_on(eng_.opt.device) && bw::win_tc_on(eng_.opt.device) && eng_.window_ok(12);
     gpu::BwGpuSuffixIndex gpu_suf;
@@ -1723,10 +1723,10 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
         int mtp_used = 0;
         if (src == kSrcMtp) {
             int use = K;
-            if (lk_.mtp_tau > 0.0f) {   // --mtp-conf: only the drafts the draft head is sure enough about (the product of its top-1 probabilities)
+            if (lk_.mtp_tau > 0.0f || draft_min_p_ > 0.0f) {   // --mtp-conf: only the drafts the draft head is sure enough about (the product of its top-1 probabilities)
                 float cum = 1.0f;
                 use = 0;
-                while (use < K && cum * dconf_[use] >= lk_.mtp_tau) cum *= dconf_[use++];
+                while (use < K && dconf_[use] >= draft_min_p_ && cum * dconf_[use] >= lk_.mtp_tau) cum *= dconf_[use++];
                 use = std::max<int>(1, use);
                 N = use + 1;
             }

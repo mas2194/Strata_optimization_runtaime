@@ -596,7 +596,8 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
                     const auto choice = opt_draft.recommend(state, request,
                         opt::HardwareCostCalibrator::preset_by_name("rtx4070ti"));
                     spec->set_draft_depth(static_cast<int>(choice.draft_len));
-                    std::fprintf(stderr, "[opt-draft] applied_depth=%u previous_acceptance_ema=%.3f proposed_min_p=%.3f (not applied)\n",
+                    spec->set_draft_min_p(static_cast<float>(choice.spec_min_p));
+                    std::fprintf(stderr, "[opt-draft] applied_depth=%u previous_acceptance_ema=%.3f applied_min_p=%.3f\n",
                                  choice.draft_len, opt_draft.smoothed_accept_rate(), choice.spec_min_p);
                 }
 #endif

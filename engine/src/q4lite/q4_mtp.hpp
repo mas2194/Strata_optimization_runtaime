@@ -122,6 +122,7 @@ public:
     enum class DecodeEnd { Done, Stopped, Cancel, NeedPlain };
     SpecDecoder(Q4Engine& e, Q4Mtp& m, int K);
     ~SpecDecoder();
+    void set_draft_min_p(float p) { draft_min_p_ = p; }
     void set_draft_depth(int k) { if (k >= 1 && k <= 8) K_ = k; }
     bool force_host = false;               // the host-accept cycle even for greedy requests (tests)
     void reset();                          // the engine was reset: the drafter starts empty
@@ -140,6 +141,7 @@ private:
     Q4Engine& eng_;
     Q4Mtp& mtp_;
     int K_;
+    float draft_min_p_ = 0.0f;
     int dr_[8] = {0, 0, 0, 0, 0, 0, 0, 0};
     float dconf_[8] = {1, 1, 1, 1, 1, 1, 1, 1};   // the draft head's top-1 probability of each draft of the next window
     int mtp_pos_ = 0;

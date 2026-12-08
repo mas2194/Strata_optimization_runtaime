@@ -122,7 +122,7 @@ struct Opts {
     std::string ple_io = "auto";         // --ple-io auto|direct|ram|mmap: the PLE (engram) table. auto: locked in RAM when it fits the RAM left after the experts, else read from the drive; direct: always the drive; ram: always RAM
     long long test_pin_limit_mib = 0;   // --test-pin-limit-mib N: test hook, a pinned request above N MiB fails (the fail-soft shrink of the RAM tier)
     std::string live_policy, live_trace;
-    bool opt_memory_auto = false, opt_draft_adapt = false;
+    bool opt_memory_auto = false, opt_draft_adapt = false, opt_async_overlap = false, opt_calibration = false;
     std::string opt_layer_profile;
     bool opt_cost_placement = false;     // --opt-placement stock|cost
     int usage_swaps = 64;               // --usage-swaps N: swaps per round of the runtime expert usage tracking (0 = off)
@@ -188,6 +188,8 @@ bool parse_args(int argc, char** argv, Opts& o) {
         else if (a == "--ram-budget-mib") o.ram_budget_mib = std::atoll(next());
         else if (a == "--ple-io") o.ple_io = next();
         else if (a == "--opt-layer-profile") { o.opt_layer_profile = next(); if (o.opt_layer_profile.empty()) return false; }
+        else if (a == "--opt-telemetry-calibration") o.opt_calibration = true;
+        else if (a == "--opt-async-overlap") o.opt_async_overlap = true;
         else if (a == "--opt-memory-auto") o.opt_memory_auto = true;
         else if (a == "--opt-draft-adapt") o.opt_draft_adapt = true;
         else if (a == "--opt-policy") { o.live_policy = next(); if (o.live_policy.empty()) return false; }
@@ -337,12 +339,15 @@ int main(int argc, char** argv) {
                              !o.dflash2.empty() || o.lookup > 0 || o.num_digit0 >= 0 || o.loop_passes)) {
         std::fprintf(stderr, "--opt-draft-adapt requires single-slot --serve with MTP and no other drafter\n"); return 2;
     }
-    if (!o.live_trace.empty() && o.live_policy.empty()) {
-        std::fprintf(stderr, "--opt-trace-out requires --opt-policy\n"); return 2;
+    if (o.opt_calibration && !o.opt_async_overlap) {
+        std::fprintf(stderr, "--opt-telemetry-calibration requires --opt-async-overlap\n"); return 2;
+    }
+    if ((!o.live_trace.empty() || o.opt_async_overlap) && o.live_policy.empty()) {
+        std::fprintf(stderr, "--opt-trace-out and --opt-async-overlap require --opt-policy\n"); return 2;
     }
     if (!o.live_policy.empty() && (o.opt_cost_placement || o.parallel != 1 ||
-        !o.mtp.empty() || !o.dflash2.empty() || o.loop_passes || !o.vision.empty())) {
-        std::fprintf(stderr, "--opt-policy currently needs plain single-slot decode; disable cost, MTP, DFlash2, Loop and Vision\n"); return 2;
+        !o.dflash2.empty() || o.loop_passes || !o.vision.empty())) {
+        std::fprintf(stderr, "--opt-policy needs single-slot text decode; disable cost, DFlash2, Loop and Vision\n"); return 2;
     }
     if ((o.opt_cost_placement || !o.live_policy.empty()) && o.usage_swaps <= 0) {
         std::fprintf(stderr, "--opt-placement cost requires --usage-swaps greater than zero\n");
@@ -698,6 +703,8 @@ int main(int argc, char** argv) {
         eopt.opt_cost_placement = o.opt_cost_placement;
         eopt.live_policy = o.live_policy;
         eopt.live_trace = o.live_trace;
+        eopt.live_async_dispatch = o.opt_async_overlap;
+        eopt.live_calibration = o.opt_calibration;
         eopt.test_pin_limit_bytes = o.test_pin_limit_mib > 0 ? static_cast<uint64_t>(o.test_pin_limit_mib) << 20 : 0;
         if (o.usage_profile == "auto") {
             const char* sh = std::getenv("STRATA_HOME");
@@ -781,8 +788,8 @@ int main(int argc, char** argv) {
         }
         if (!o.live_policy.empty()) {
             eng.set_graphs(false);
-            std::fprintf(stderr, "[opt-live] active policy=%s interval=8 actions=VRAM-swaps,RAM-prefetch,eligible-SSD-prefetch; CPU placement and MTP control not applied\n",
-                         o.live_policy.c_str());
+            std::fprintf(stderr, "[opt-live] active policy=%s interval=8 cuda_cpu_dag=%d eager_mtp=%d\n",
+                         o.live_policy.c_str(), o.opt_async_overlap, !o.mtp.empty());
         }
         kv_el.set_source(&el_experts);
         for (auto& k : kv_els) k->set_source(&el_experts);
