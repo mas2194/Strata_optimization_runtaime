@@ -62,9 +62,14 @@ ExecutionPlan MPCPolicy::optimize(const RuntimeState& state,
 
     const uint32_t m = static_cast<uint32_t>(misses.size());
     const uint32_t base_w = std::clamp<uint32_t>(adapted_workers_, 1, cost.max_cpu_workers);
+    const bool measured = cost.has_q4_measurements();
+    uint64_t miss_bytes = 0;
+    for (const auto& expert : misses) miss_bytes += expert.weight_bytes;
+    const auto pairs = static_cast<uint32_t>(request.routed_experts.size());
     uint32_t best_k = 0;
     uint32_t best_w = base_w;
-    double best_mk = std::numeric_limits<double>::max();
+    double best_mk = measured ? cost.q4_layer_us(pairs, miss_bytes) : std::numeric_limits<double>::max();
+    plan.native_host_fallback = measured;
     double best_pcie_us = 0.0;
     double best_cpu_us = 0.0;
 
@@ -74,6 +79,10 @@ ExecutionPlan MPCPolicy::optimize(const RuntimeState& state,
     }
     if (w_cands.empty()) w_cands.push_back(base_w);
 
+    if (measured) {
+        w_cands.clear();
+        for (uint32_t w = 1; w <= std::min(m, cost.max_cpu_workers); ++w) w_cands.push_back(w);
+    }
     for (uint32_t w : w_cands) {
         for (uint32_t k = 0; k <= m; ++k) {
             const uint32_t cpu_cnt = m - k;
@@ -89,11 +98,26 @@ ExecutionPlan MPCPolicy::optimize(const RuntimeState& state,
                 if (i < k) pcie_us += cost.estimate_pcie_stream_us(misses[i].weight_bytes, cf);
                 else cpu_us += cost.estimate_cpu_pool_us(misses[i].weight_bytes, w, cf);
             }
-            const double mk = std::max(gpu_base + pcie_us, cpu_us);
-            if (mk < best_mk) {
+            uint32_t workers = w;
+            double mk = std::max(gpu_base + pcie_us, cpu_us);
+            if (measured) {
+                workers = std::min(w, cpu_cnt);
+                std::vector<double> work(workers, 0.0);
+                uint64_t dma = 0;
+                for (uint32_t i = 0; i < k; ++i) dma += misses[i].weight_bytes;
+                for (uint32_t i = k; i < m; ++i)
+                    work[(i-k) % workers] += cost.estimate_cpu_pool_us(misses[i].weight_bytes, 1, cf);
+                const double slow = work.empty() ? 0.0 : *std::max_element(work.begin(), work.end());
+                mk = cost.q4_dispatched_layer_us(pairs - cpu_cnt, 0, dma, k, cpu_cnt, slow);
+                pcie_us = cost.q4_dma_us(dma, k);
+                cpu_us = cpu_cnt ? slow + cost.cpu_pool_dispatch_us + cost.cpu_pool_repark_us * cpu_cnt : 0;
+            }
+            // Prefer native when effects smaller than timer/dispatch noise.
+            if (mk + (measured && plan.native_host_fallback ? 5.0 : 0.0) < best_mk) {
+                plan.native_host_fallback = false;
                 best_mk = mk;
                 best_k = k;
-                best_w = w;
+                best_w = std::max<uint32_t>(workers, 1);
                 best_pcie_us = pcie_us;
                 best_cpu_us = cpu_us;
             }
@@ -110,7 +134,12 @@ ExecutionPlan MPCPolicy::optimize(const RuntimeState& state,
     for (uint32_t i = 0; i < m; ++i) {
         ExpertAssignment a;
         a.key = misses[i].key;
-        if (i < best_k) {
+        if (plan.native_host_fallback) {
+            // The native kernel can read a host slab without staging it.
+            // The flag also tells the adapter not to route these through CPU.
+            a.target = ExecutionTarget::GPU_HOST_MAPPED;
+            a.estimated_cost_us = cost.q4_native_host_us(misses[i].weight_bytes);
+        } else if (i < best_k) {
             a.target = ExecutionTarget::GPU_PCIE_STREAM;
             a.estimated_cost_us = cost.estimate_pcie_stream_us(misses[i].weight_bytes, best_cf);
         } else {
@@ -123,7 +152,7 @@ ExecutionPlan MPCPolicy::optimize(const RuntimeState& state,
     // ------------------------------------------------------------------
     // 2. 中期層: ホライズンH予測確率に基づくリスク調整済スワップ & 非同期Prefetch
     // ------------------------------------------------------------------
-    const double unit_save =
+    const double unit_save = measured ? cost.q4_native_host_us(cost.avg_expert_bytes) :
         cost.estimate_pcie_stream_us(cost.avg_expert_bytes, 1.0) -
         cost.estimate_gpu_resident_us(cost.avg_expert_bytes, request.num_tokens);
     const double swap_cost = cost.estimate_cache_swap_us(cost.avg_expert_bytes);
@@ -211,14 +240,14 @@ ExecutionPlan MPCPolicy::optimize(const RuntimeState& state,
                                           : static_cast<double>(best_k) / static_cast<double>(m);
     plan.recommended_spec_min_p = adapted_spec_min_p_;
     plan.recommended_spec_draft_len = adapted_draft_len_;
-    plan.predicted_gpu_time_us = gpu_base;
+    plan.predicted_gpu_time_us = measured ? cost.q4_layer_us(pairs, plan.native_host_fallback ? miss_bytes : 0) : gpu_base;
     plan.predicted_pcie_time_us = best_pcie_us;
     plan.predicted_cpu_time_us = best_cpu_us;
 
     const auto t1 = std::chrono::steady_clock::now();
     plan.solver_overhead_us = std::chrono::duration<double, std::micro>(t1 - t0).count();
     plan.predicted_total_latency_us =
-        std::max(gpu_base + best_pcie_us, best_cpu_us) + plan.predicted_swap_cost_us + plan.solver_overhead_us;
+        (measured ? best_mk : std::max(gpu_base + best_pcie_us, best_cpu_us)) + plan.predicted_swap_cost_us + plan.solver_overhead_us;
     return plan;
 }
 

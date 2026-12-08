@@ -1,5 +1,7 @@
 #pragma once
 
+#include <algorithm>
+#include <array>
 #include <cstdint>
 #include <string>
 #include <unordered_map>
@@ -31,7 +33,8 @@ struct ExpertKeyHash {
 enum class ExecutionTarget : uint8_t {
     GPU_RESIDENT = 0,   // VRAMキャッシュ常駐ExpertをGPUで直接演算
     GPU_PCIE_STREAM,    // ホストRAMからPCIe経由で転送してGPU演算 (--pcie-frac 相当)
-    CPU_POOL            // CPU SIMD Expert Poolで演算 (--pool-workers 相当)
+    CPU_POOL,           // CPU SIMD Expert Poolで演算 (--pool-workers 相当)
+    GPU_HOST_MAPPED     // Native GPU kernel reads mapped pinned host weights
 };
 
 enum class PolicyType : uint8_t {
@@ -81,6 +84,55 @@ struct HardwareCostModel {
 
     // 競合ペナルティ (CPU Pool と PCIe DMA が同時にRAM帯域を消費する際の減衰係数)
     double ram_pcie_contention_alpha = 0.18;
+
+    // Only populated by the calibrated Q4 CUDA executor. These are measured
+    // path costs, not DRAM peak rates or simulation defaults.
+    double q4_gpu_batch_us_per_pair = 0.0; // 3 GPU kernels over a full top-k
+    double q4_mapped_us_per_mb = 0.0;      // incremental mapped-host GPU read
+    // Measured mixture curve: host MB and incremental GPU microseconds,
+    // both per routed pair. Origin is fixed at (0,0).
+    struct Q4MixPoint { double host_mb=0.0, extra_us=0.0; };
+    std::array<Q4MixPoint,3> q4_host_curve{};
+    uint32_t q4_host_curve_points = 0;
+    double q4_route_and_submit_us = 0.0;   // synchronization + dispatch setup
+
+    bool has_q4_measurements() const noexcept { return q4_gpu_batch_us_per_pair > 0; }
+    double q4_native_host_us(uint64_t weight_bytes) const noexcept {
+        const double slope = q4_host_curve_points ? q4_host_curve[0].extra_us / q4_host_curve[0].host_mb
+                                                  : q4_mapped_us_per_mb;
+        return slope * static_cast<double>(weight_bytes) / 1e6;
+    }
+    double q4_host_mix_us(uint32_t pairs, uint64_t host_bytes) const noexcept {
+        if (!pairs || !host_bytes) return 0.0;
+        if (!q4_host_curve_points) return q4_native_host_us(host_bytes);
+        const double x = static_cast<double>(host_bytes) / (1e6 * pairs);
+        Q4MixPoint prev{};
+        for (uint32_t i=0; i<q4_host_curve_points; ++i) {
+            const auto& pt = q4_host_curve[i];
+            if (x <= pt.host_mb || i+1 == q4_host_curve_points)
+                return pairs * (prev.extra_us + (x-prev.host_mb) *
+                        (pt.extra_us-prev.extra_us) / (pt.host_mb-prev.host_mb));
+            prev=pt;
+        }
+        return 0.0;
+    }
+    double q4_dma_us(uint64_t bytes, uint32_t slabs) const noexcept {
+        return slabs * pcie_transfer_overhead_us + static_cast<double>(bytes) / (pcie_h2d_gbps * 1e3);
+    }
+    double q4_layer_us(uint32_t pairs, uint64_t mapped_pair_bytes) const noexcept {
+        return q4_gpu_batch_us_per_pair * pairs + q4_host_mix_us(pairs,mapped_pair_bytes);
+    }
+    double q4_dispatched_layer_us(uint32_t gpu_pairs, uint64_t mapped_pair_bytes,
+                                   uint64_t staged_bytes, uint32_t staged_slabs,
+                                   uint32_t cpu_pairs, double cpu_work_us) const noexcept {
+        // All-GPU keeps the three batched kernels. Mixed CPU/GPU currently
+        // submits three kernels per GPU pair and a result copy per CPU pair.
+        const double gpu = (cpu_pairs ? gpu_kernel_launch_us : q4_gpu_batch_us_per_pair) * gpu_pairs
+                           + q4_host_mix_us(gpu_pairs,mapped_pair_bytes);
+        const double cpu = cpu_pairs ? cpu_work_us + cpu_pool_dispatch_us +
+                     cpu_pool_repark_us * cpu_pairs : 0.0;
+        return q4_route_and_submit_us + std::max(gpu + q4_dma_us(staged_bytes, staged_slabs), cpu);
+    }
 
     // モデル/Expertサイズ [bytes]
     uint64_t avg_expert_bytes = 2'400'000;    // 例: ~2.4 MB (IQ3_XXS相当)
@@ -203,6 +255,10 @@ struct ExecutionPlan {
 
     // 各Expertの実行先割り当て
     std::vector<ExpertAssignment> assignments;
+
+    // A mapped-host GPU layer uses the existing Q4 path, not custom
+    // host dispatch. Cache moves and prefetch decisions still apply.
+    bool native_host_fallback = false;
 
     // キャッシュ入れ替え指示（正味ゲインが正のもののみ）
     std::vector<CacheSwapAction> cache_swaps;

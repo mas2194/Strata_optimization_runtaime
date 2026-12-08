@@ -7,6 +7,7 @@
 #include "strata/opt/prefetch_controller.hpp"
 #include "strata/opt/speculative_controller.hpp"
 #include "strata/opt/telemetry_tracer.hpp"
+#include "strata/opt/policies/mpc_policy.hpp"
 
 using namespace strata::opt;
 
@@ -27,6 +28,52 @@ int main() {
         cal.update_from_telemetry(rec);
         assert(cal.observation_count() == 1);
         std::cout << "[PASS] test_hardware_cost_calibrator\n";
+    }
+
+    // Physical measurements must not inherit the simulator's 4 GB/s floor.
+    {
+        HardwareCostCalibrator cal;
+        auto& c=cal.mutable_model();
+        c.max_cpu_workers=8;
+        cal.observe_q4_cpu(720'000,12'000.0,true);
+        assert(std::abs(c.cpu_single_worker_gbps-0.06)<1e-9);
+        assert(std::abs(c.cpu_ram_saturation_gbps-0.48)<1e-9);
+        c.pcie_transfer_overhead_us=4;
+        cal.observe_q4_dma(720'000,1,34.0,true);
+        assert(std::abs(c.pcie_h2d_gbps-24.0)<1e-9);
+        cal.observe_q4_dma(720'000,1,3.0);
+        assert(std::abs(c.pcie_h2d_gbps-24.0)<1e-9);
+        assert(std::abs(c.q4_dma_us(1'440'000,2)-68.0)<1e-9);
+        // The same unique slab reused twice incurs one DMA.
+        assert(std::abs(c.q4_dma_us(720'000,1)-34.0)<1e-9);
+        c.q4_gpu_batch_us_per_pair=3;
+        c.q4_route_and_submit_us=10;
+        c.q4_mapped_us_per_mb=22;
+        RuntimeState st;
+        ExpertRequest req;
+        req.routed_experts={{{0,1},0.6f,720'000},{{0,2},0.4f,720'000}};
+        MPCPolicy mpc;
+        auto plan=mpc.optimize(st,req,c);
+        assert(plan.native_host_fallback && plan.assignments.size()==2);
+        for(const auto& a:plan.assignments) assert(a.target==ExecutionTarget::GPU_HOST_MAPPED);
+        c.q4_host_curve[0]={0.1,1.0};
+        c.q4_host_curve[1]={0.5,10.0};
+        c.q4_host_curve_points=2;
+        // A mixed batch interpolates between measured points, rather than
+        // assuming the slope of the all-host observation.
+        assert(std::abs(c.q4_host_mix_us(8,800'000)-8.0)<1e-9);
+        assert(std::abs(c.q4_host_mix_us(8,2'400'000)-44.0)<1e-9);
+        c.q4_host_curve_points=0;
+        c.q4_mapped_us_per_mb=160;
+        plan=mpc.optimize(st,req,c);
+        assert(!plan.native_host_fallback);
+        for(const auto& a:plan.assignments) assert(a.target==ExecutionTarget::GPU_PCIE_STREAM);
+        cal.observe_q4_cpu(720'000,8.0,true);
+        c.cpu_pool_dispatch_us=1; c.cpu_pool_repark_us=1;
+        plan=mpc.optimize(st,req,c);
+        assert(!plan.native_host_fallback && plan.recommended_pool_workers<=2);
+        for(const auto& a:plan.assignments) assert(a.target==ExecutionTarget::CPU_POOL);
+        std::cout << "[PASS] test_q4_measured_cost_dispatch\n";
     }
 
     // 2. ExpertCacheManager

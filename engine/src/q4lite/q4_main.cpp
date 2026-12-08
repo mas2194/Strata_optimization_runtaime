@@ -704,7 +704,7 @@ int main(int argc, char** argv) {
         eopt.live_policy = o.live_policy;
         eopt.live_trace = o.live_trace;
         eopt.live_async_dispatch = o.opt_async_overlap;
-        eopt.live_calibration = o.opt_calibration;
+        eopt.live_calibration = o.opt_async_overlap;  // measurement is the default for the physical dispatcher
         eopt.test_pin_limit_bytes = o.test_pin_limit_mib > 0 ? static_cast<uint64_t>(o.test_pin_limit_mib) << 20 : 0;
         if (o.usage_profile == "auto") {
             const char* sh = std::getenv("STRATA_HOME");

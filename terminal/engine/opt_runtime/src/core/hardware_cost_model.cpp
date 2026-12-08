@@ -93,7 +93,7 @@ double HardwareCostCalibrator::evaluate_plan_latency(const ExecutionPlan& plan,
     uint32_t cpu_cnt = 0;
     uint32_t gpu_cnt = 0;
     for (const auto& a : plan.assignments) {
-        if (a.target == ExecutionTarget::GPU_RESIDENT) ++gpu_cnt;
+        if (a.target == ExecutionTarget::GPU_RESIDENT || a.target == ExecutionTarget::GPU_HOST_MAPPED) ++gpu_cnt;
         else if (a.target == ExecutionTarget::GPU_PCIE_STREAM) ++pcie_cnt;
         else ++cpu_cnt;
     }
@@ -115,6 +115,29 @@ double HardwareCostCalibrator::evaluate_plan_latency(const ExecutionPlan& plan,
     const double swap_us = static_cast<double>(plan.cache_swaps.size()) *
                            cost.estimate_cache_swap_us(cost.avg_expert_bytes);
     return std::max(gpu_us + pcie_us, cpu_us) + swap_us + plan.solver_overhead_us;
+}
+
+void HardwareCostCalibrator::observe_q4_cpu(uint64_t bytes, double worker_us, bool seed) noexcept {
+    if (!bytes || !std::isfinite(worker_us) || worker_us <= 0) return;
+    const double rate = static_cast<double>(bytes) / (worker_us * 1000.0);
+    if (!std::isfinite(rate) || rate <= 0) return;
+    const double a = seed ? 1.0 : ema_alpha_;
+    model_.cpu_single_worker_gbps += a * (rate - model_.cpu_single_worker_gbps);
+    // A measured compute-equivalent rate, not a minimum RAM bandwidth.
+    model_.cpu_ram_saturation_gbps = std::min(model_.ram_bandwidth_gbps,
+        model_.cpu_single_worker_gbps * model_.max_cpu_workers);
+    ++observations_;
+}
+
+void HardwareCostCalibrator::observe_q4_dma(uint64_t bytes, uint32_t transfers,
+                                           double event_us, bool seed) noexcept {
+    if (!bytes || !transfers || !std::isfinite(event_us)) return;
+    const double payload_us = event_us - transfers * model_.pcie_transfer_overhead_us;
+    if (payload_us <= 1.0) return;
+    const double rate = static_cast<double>(bytes) / (payload_us * 1000.0);
+    if (!std::isfinite(rate) || rate <= 0 || rate > 128.0) return;
+    model_.pcie_h2d_gbps += (seed ? 1.0 : ema_alpha_) * (rate - model_.pcie_h2d_gbps);
+    ++observations_;
 }
 
 void HardwareCostCalibrator::update_from_telemetry(const TelemetryRecord& record) {

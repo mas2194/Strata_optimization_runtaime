@@ -31,6 +31,12 @@ public:
     // 実測テレメトリからのオンラインEMAキャリブレーション
     void update_from_telemetry(const TelemetryRecord& record);
 
+    // Q4 real observations. Worker time is useful compute, not a whole
+    // overlapped drain divided by a guessed worker count.
+    void observe_q4_cpu(uint64_t bytes, double worker_us, bool seed = false) noexcept;
+    void observe_q4_dma(uint64_t bytes, uint32_t transfers, double event_us,
+                        bool seed = false) noexcept;
+
     const HardwareCostModel& model() const noexcept { return model_; }
     HardwareCostModel& mutable_model() noexcept { return model_; }
     uint64_t observation_count() const noexcept { return observations_; }
