@@ -44,6 +44,11 @@
 #include <thread>
 #include <vector>
 
+#ifdef Q4LITE_HAVE_OPT_PLACEMENT
+#include "strata/opt/speculative_controller.hpp"
+#include "strata/opt/hardware_cost_model.hpp"
+#endif
+
 namespace strata::q4lite {
 
 struct ServeCfg {
@@ -59,6 +64,7 @@ struct ServeCfg {
     Q4Dflash2Runner* df2_runner = nullptr;            // pre-initialized runner (optional; created on demand if null)
     int df2_tree_n = 16;                              // DFlash2 verify window width (6..16)
     float draft_conf = 0.35f;                         // --draft-conf threshold (default 0.35 on sm_120)
+    bool opt_draft_adapt = false;
     int spec_k = 2;                                   // drafts per round
     int n_embd = 2048;                                // the model width (the picture rows must match it)
     int slots = 1;                                    // --parallel N: batch slots (q4_serve_batch.hpp); 1 = the single-request loop below
@@ -345,6 +351,9 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
     std::string err;
     std::unique_ptr<SpecDecoder> spec;
     if (cfg.mtp) spec.reset(new SpecDecoder(E, *cfg.mtp, cfg.spec_k));
+#ifdef Q4LITE_HAVE_OPT_PLACEMENT
+    opt::SpeculativeController opt_draft(static_cast<uint32_t>(std::max(1, cfg.spec_k)));
+#endif
     std::unique_ptr<Q4Dflash2Runner> df2_run_own;
     Q4Dflash2* df2_dev = cfg.dflash2;
     Q4Dflash2Runner* df2_run = cfg.df2_runner;
@@ -578,6 +587,22 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
                 SpecSampling sp;
                 sp.temperature = q.temperature; sp.top_p = q.top_p; sp.min_p = q.min_p; sp.top_k = q.top_k; sp.seed = q.seed;
                 sp.pen_repeat = q.pen_repeat; sp.pen_freq = q.pen_freq; sp.pen_present = q.pen_present; sp.pen_last_n = q.pen_last_n; sp.pen_from = q.pen_from;
+#ifdef Q4LITE_HAVE_OPT_PLACEMENT
+                if (cfg.opt_draft_adapt) {
+                    opt::RuntimeState state;
+                    state.recent_vram_hit_rate = double(cfg.vram_ranks) / std::max(1, cfg.vram_ranks + cfg.host_ranks);
+                    opt::ExpertRequest request;
+                    request.draft_confidence = opt_draft.smoothed_accept_rate();
+                    const auto choice = opt_draft.recommend(state, request,
+                        opt::HardwareCostCalibrator::preset_by_name("rtx4070ti"));
+                    spec->set_draft_depth(static_cast<int>(choice.draft_len));
+                    // Keep draft_min_p at 0.0f so Q4Mtp keeps need_conf=false (preserving
+                    // the 99.8%-pruning lossless Bit-Plane draft head and full-window verification).
+                    spec->set_draft_min_p(0.0f);
+                    std::fprintf(stderr, "[opt-draft] applied_depth=%u previous_acceptance_ema=%.3f applied_min_p=0.000 (recommended=%.3f)\n",
+                                 choice.draft_len, opt_draft.smoothed_accept_rate(), choice.spec_min_p);
+                }
+#endif
                 SpecDecoder::DecodeEnd end = SpecDecoder::DecodeEnd::Done;
                 have_stats = true;
                 if (!spec->start(q.ids.data() + last_off, last_n, last_off, next, err) ||
@@ -593,6 +618,10 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
                     return 1;
                 }
                 for (int j = 0; j < 8; ++j) { spec_offered += sstats.tried[j]; spec_accepted += sstats.accepted[j]; }   // MTP windows (the default path: unchanged) ...
+#ifdef Q4LITE_HAVE_OPT_PLACEMENT
+                if (cfg.opt_draft_adapt && spec_offered > 0)
+                    opt_draft.observe_acceptance(double(spec_accepted) / spec_offered);
+#endif
                 spec_offered += sstats.ext_drafted; spec_accepted += sstats.ext_accepted;                                // ... plus the drafts of host windows (--lookup / --num-draft)
                 fed = E.pos();
                 if (end != SpecDecoder::DecodeEnd::NeedPlain) break;

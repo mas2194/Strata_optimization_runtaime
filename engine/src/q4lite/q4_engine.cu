@@ -1111,6 +1111,13 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
     };
     auto f_inject = [&](cudaStream_t st) { gpu::hc_inject(I.h, I.y, I.raw, N, c.hc, D, st); };
     std::string stage_err;   // the SSD tier's failure (f_moe cannot return one)
+#ifdef Q4LITE_HAVE_OPT_PLACEMENT
+    auto* live_tracker = (N == 1 || I.win_req) ? dynamic_cast<ElasticExperts*>(m_->tracker) : nullptr;
+    if (live_tracker && !live_tracker->live_policy_enabled()) live_tracker = nullptr;
+    const bool live_eager = live_tracker && live_tracker->needs_eager_step();
+#else
+    constexpr bool live_eager = false;
+#endif
     auto ensure_cpu_moe = [&]() {
         if (I.cpu_moe_tried) return;
         I.cpu_moe_tried = true;
@@ -1253,6 +1260,9 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             L::gemv_f32(e.gate, c.n_exp, D, I.x, N, I.rlog, st);
             gpu::route_topk(I.rlog, N, c.n_exp, c.top_k, c.norm_topk, I.ridx, I.rw, st);
         }
+#ifdef Q4LITE_HAVE_OPT_PLACEMENT
+        if (live_tracker && live_tracker->wants_live_routes() && !live_tracker->capture_live_route(il, I.ridx, I.rw, st, stage_err)) return;
+#endif
         if (m_->d_usage) elastic_count_route(I.ridx, N * c.top_k, il, c.n_exp, m_->d_usage, st);   // Q4-ELASTIC: the usage of the experts, counted on the device
         if (opt.profile) sec("router_shared");
         if (m_->stager && !m_->stager->stage(il, N * c.top_k, I.ridx, st, stage_err) && stage_err.empty()) stage_err = "expert staging failed";   // the SSD tier: the selected experts become addressable
@@ -1465,6 +1475,11 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                                                      I.xr, I.gu, I.act, I.ye, opt.device, st, dn_mask);
             }
 #endif
+#ifdef Q4LITE_HAVE_OPT_PLACEMENT
+            if (!moe_win_tc_done && live_tracker && !q8_in && !q8_act && I.moe.q8_max == 0) {
+                if (!live_tracker->dispatch_live_layer(il, N, I.ridx, I.xr, I.gu, I.act, I.ye, st, moe_win_tc_done, stage_err)) return;
+            }
+#endif
             if (!moe_win_tc_done) {
                 int eff_grp_min = (I.win_mode && N >= 2 && N <= 16 && bw::win_group_on(opt.device)) ? 2 : ((I.win_mode && (N <= 16 || bw::exact_mode(opt.device))) ? 0 : opt.moe_tc_min_n);
                 static const int halo_win_grp = halo_q4_env_sub_int("STRATA_HALO_Q4_WIN_GRP", 4);   // STRATA_HALO_Q4: verify windows take the grouped kernel from this many rows
@@ -1604,7 +1619,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
     // STRATA_Q4_D_PLE (default on, =0 off) (decode graph, one token): the PLE rows are only ISSUED here (the SSD reads run on the reader's thread) and collected just before the segment that holds the PLE layer, so the
     // GPU runs embed + the layers before it meanwhile (PleTable::issue / collect; the rows and their decode are the ones gather_batch returns)
     static const bool ple_overlap = [] { const char* e = std::getenv("STRATA_Q4_D_PLE"); return !(e && e[0] == '0'); }();
-    const bool ple_split = ple_overlap && !(I.halo == 2 && m_->ple_seed_rows > 0) && I.ple && I.has_ple && N == 1 && n_logits <= 1 && !embd_in && I.graphs && !I.batch && !I.seg && !opt.capture && !opt.profile && !m_->stager && !I.win_req && !I.tree_req && !I.loop;
+    const bool ple_split = ple_overlap && !(I.halo == 2 && m_->ple_seed_rows > 0) && I.ple && I.has_ple && N == 1 && n_logits <= 1 && !embd_in && I.graphs && !live_eager && !I.batch && !I.seg && !opt.capture && !opt.profile && !m_->stager && !I.win_req && !I.tree_req && !I.loop;
     bool ple_collected = !ple_split;
     if (I.ple && I.has_ple && !(I.tree_req && !I.tree_h_ids)) {
         bool pok = true;
@@ -1672,7 +1687,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             if (opt.profile) sec("tree_draft");
             return true;
         };
-        const bool use_tree_graphs = I.graphs && !opt.profile;
+        const bool use_tree_graphs = I.graphs && !opt.profile && !live_eager;
         const uint64_t tkey = (static_cast<uint64_t>(I.tree_tag) << 8) | static_cast<uint64_t>(N) | (use_vhead_bp ? 0x10000ull : 0ull);
         bool ok = true;
         if (!is_cond) {
@@ -1853,7 +1868,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             if (e != cudaSuccess) { err = std::string("window graph instantiate: ") + cudaGetErrorString(e); return false; }
             return true;
         };
-        const bool use_win_graphs = I.graphs && !opt.profile;
+        const bool use_win_graphs = I.graphs && !opt.profile && !live_eager;
         bool ok = true;
         if (I.win_sample) {
             if (I.win_stateS[N] == 0 || !use_win_graphs) {
@@ -1894,7 +1909,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         I.win_mode = false; g_win_gemv = false; g_win_dev = -1;
         return ok;
     }
-    const bool graphs = I.graphs && !embd_in && !I.batch && N == 1 && n_logits <= 1 && !opt.capture && !opt.profile && !m_->stager;   // the SSD tier syncs the stream at every MoE layer
+    const bool graphs = I.graphs && !embd_in && !I.batch && N == 1 && n_logits <= 1 && !opt.capture && !opt.profile && !m_->stager && !live_eager;   // the SSD tier syncs the stream at every MoE layer
     if (graphs) {
         // ---- decode with CUDA graphs: the GDN / MoE / hyper-connection work between two eager points (the PLE gather, an attention mixer) is one captured graph
         if (I.gdn_pos_dirty || !I.graph_ready) { I.mix->sync_gdn_pos(pos_); I.gdn_pos_dirty = false; }
@@ -2323,7 +2338,15 @@ bool Q4Engine::forward_segments(const int* slots, const int* lens, const int* wa
 }
 
 bool Q4Engine::window_ok(int N) const {
-    if (!m_ || !p_->mix || p_->cur != 0 || !p_->graphs || N < 2 || N > opt.max_tokens || !p_->mix->window_graph_ok(N)) return false;
+    bool enable_eager_live_windows = false;
+#ifdef Q4LITE_HAVE_OPT_PLACEMENT
+    if (m_) {
+        const auto* tracker = dynamic_cast<const ElasticExperts*>(m_->tracker);
+        enable_eager_live_windows = tracker && tracker->live_policy_enabled();
+    }
+#endif
+    if (!m_ || !p_->mix || p_->cur != 0 || (!p_->graphs && !enable_eager_live_windows) ||
+        N < 2 || N > opt.max_tokens || !p_->mix->window_graph_ok(N)) return false;
     if (N <= 16) return N <= opt.logits_rows;
     return N <= 64 && m_->vhead_bp.valid() && p_->vhead_sc.arena != nullptr;
 }
