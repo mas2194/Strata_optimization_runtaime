@@ -493,7 +493,7 @@ int main(int argc, char** argv) {
             const auto sz = std::filesystem::file_size(o.mtp, ec);
             if (!ec && sz > 0) in.mtp_draft_vram_bytes = sz;
         }
-        in.max_draft_depth = 3;
+        in.max_draft_depth = 4;
         auto hw = strata::opt::HardwareCostCalibrator::preset_by_name("rtx4070ti");
         const auto decision = strata::opt::UnifiedMemoryArbiter::optimize(in, hw);
         if (decision.effective_tok_per_sec <= 0.0) { std::fprintf(stderr, "opt-memory: no feasible plan\n"); return 2; }

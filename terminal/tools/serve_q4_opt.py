@@ -27,6 +27,7 @@ def main() -> int:
     parser.add_argument("--memory-auto", action="store_true")
     parser.add_argument("--draft-adapt", action="store_true")
     parser.add_argument("--mtp-file", type=Path)
+    parser.add_argument("--spec", type=int, metavar="K")
     parser.add_argument("--port", type=int, default=18095)
     parser.add_argument("--vram-reserve", type=int, default=1024, metavar="MiB")
     args = parser.parse_args()
@@ -94,7 +95,8 @@ def main() -> int:
     if args.draft_adapt:
         engine_args.append("--opt-draft-adapt")
     if mtp_file is not None:
-        engine_args += ["--mtp", str(mtp_file), "--spec", "3"]
+        spec_k = args.spec if args.spec is not None else (4 if args.draft_adapt else 3)
+        engine_args += ["--mtp", str(mtp_file), "--spec", str(spec_k)]
     server = terminal / "serve/server.py"
     config = {
         "exe": str(exe), "arch": "qwen4exp_q4_lite", "backend": "cuda",

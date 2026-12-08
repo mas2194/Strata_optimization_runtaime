@@ -96,6 +96,7 @@ public:
 
 private:
     bool run_live_policy(cudaStream_t stream, std::string& err);
+    bool run_live_global_promote(cudaStream_t stream, std::string& err);
     bool stage_host(int layer, int n_pairs, const int* ids, cudaStream_t stream, std::string& err);
     struct Impl;
     Impl* p_ = nullptr;
