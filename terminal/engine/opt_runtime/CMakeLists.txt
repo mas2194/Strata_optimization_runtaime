@@ -10,6 +10,7 @@ option(STRATA_OPT_BUILD_TOOLS "Build benchmark and trace replay tools" ON)
 
 add_library(strata_opt_runtime STATIC
     src/core/hardware_cost_model.cpp
+    src/core/elastic_placement.cpp
     src/core/telemetry_tracer.cpp
     src/core/expert_cache_manager.cpp
     src/core/prefetch_controller.cpp
@@ -51,6 +52,10 @@ endif()
 
 if(STRATA_OPT_BUILD_TESTS)
     enable_testing()
+
+    add_executable(test_elastic_placement tests/test_elastic_placement.cpp)
+    target_link_libraries(test_elastic_placement PRIVATE strata_opt_runtime)
+    add_test(NAME test_elastic_placement COMMAND test_elastic_placement)
 
     add_executable(test_core tests/test_core.cpp)
     target_link_libraries(test_core PRIVATE strata_opt_runtime)

@@ -115,6 +115,7 @@ struct Opts {
     int ring_slots = 0;                 // --ring-slots N: slots of the SSD tier's pinned ring (default 1024)
     std::string ple_io = "auto";         // --ple-io auto|direct|ram|mmap: the PLE (engram) table. auto: locked in RAM when it fits the RAM left after the experts, else read from the drive; direct: always the drive; ram: always RAM
     long long test_pin_limit_mib = 0;   // --test-pin-limit-mib N: test hook, a pinned request above N MiB fails (the fail-soft shrink of the RAM tier)
+    bool opt_cost_placement = false;     // --opt-placement stock|cost
     int usage_swaps = 64;               // --usage-swaps N: swaps per round of the runtime expert usage tracking (0 = off)
     std::string usage_profile = "auto"; // --usage-profile PATH|auto|off: the per-user profile of the experts the runs really used (auto: STRATA_HOME/q4lite-usage/<model file>.bin)
     long long ram_budget_mib = -1;      // --ram-budget-mib N: pinned RAM the expert tier may hold; the coldest experts beyond it are read from the model file (the SSD tier). -1 auto: physical RAM less --ram-reserve-mib (2 GiB); 0: no limit
@@ -177,6 +178,11 @@ bool parse_args(int argc, char** argv, Opts& o) {
         else if (a == "--kv-init-cells") { o.kv_init_cells = std::atoi(next()); o.kv_init_set = true; }
         else if (a == "--ram-budget-mib") o.ram_budget_mib = std::atoll(next());
         else if (a == "--ple-io") o.ple_io = next();
+        else if (a == "--opt-placement") {
+            const std::string v = next();
+            if (v != "stock" && v != "cost") { std::fprintf(stderr, "--opt-placement must be stock or cost\n"); return false; }
+            o.opt_cost_placement = v == "cost";
+        }
         else if (a == "--usage-swaps") o.usage_swaps = std::atoi(next());
         else if (a == "--test-pin-limit-mib") o.test_pin_limit_mib = std::atoll(next());
         else if (a == "--usage-profile") o.usage_profile = next();
@@ -310,6 +316,13 @@ int main(int argc, char** argv) {
 #endif
     Opts o;
     if (!parse_args(argc, argv, o)) return 2;
+#ifndef Q4LITE_HAVE_OPT_PLACEMENT
+    if (o.opt_cost_placement) { std::fprintf(stderr, "--opt-placement cost requires a CUDA build with Q4LITE_OPT_RUNTIME\n"); return 2; }
+#endif
+    if (o.opt_cost_placement && o.usage_swaps <= 0) {
+        std::fprintf(stderr, "--opt-placement cost requires --usage-swaps greater than zero\n");
+        return 2;
+    }
     if (o.rdna23_selftest || (gpu::rdna23_master_enabled() && std::getenv("STRATA_RDNA23_SELFTEST") && std::getenv("STRATA_RDNA23_SELFTEST")[0] == '1')) {   // the variable only with STRATA_RDNA23=1 (a server with it set must not exit)
         std::string rep;
         const bool ok = cpu::rdna23_cpu_moe_selftest(rep);
@@ -617,12 +630,17 @@ int main(int argc, char** argv) {
     if (vision_on && !eng.enable_mm(err)) { std::fprintf(stderr, "[vision] pictures are off: %s\n", err.c_str()); vision_on = false; }   // before the first forward: the decode graphs capture the M-RoPE table's address
     std::printf("q4lite: mixers state arena %.1f MiB for %d slot(s)\n", eng.state_bytes() / 1048576.0, eng.slots());
     ElasticExperts el_experts;
+    if (o.opt_cost_placement && el_mode != 1) {
+        std::fprintf(stderr, "--opt-placement cost requires elastic experts\n");
+        return 2;
+    }
     if (el_mode == 1) {
         const uint64_t freeb = q4_free_device_bytes(o.device);
         ElasticOptions eopt;
         eopt.floor_bytes = o.vram_reserve_mb * (1ull << 20);
         eopt.path = o.model;
         eopt.swaps_per_round = std::max(0, o.usage_swaps);
+        eopt.opt_cost_placement = o.opt_cost_placement;
         eopt.test_pin_limit_bytes = o.test_pin_limit_mib > 0 ? static_cast<uint64_t>(o.test_pin_limit_mib) << 20 : 0;
         if (o.usage_profile == "auto") {
             const char* sh = std::getenv("STRATA_HOME");
@@ -647,6 +665,13 @@ int main(int argc, char** argv) {
         std::string how = "expert id order";
         if (o.expert_order != "id" && !expert_hot_order(f, eopt.order, how)) { std::fprintf(stderr, "expert order: %s\n", how.c_str()); return 1; }
         if (!el_experts.init(f, model, eopt, err)) { std::fprintf(stderr, "elastic experts: %s\n", err.c_str()); return 1; }
+        if (o.opt_cost_placement) {
+            if (!model.tracker) {
+                std::fprintf(stderr, "--opt-placement cost could not start expert usage tracking (no movable host tier or allocation failed)\n");
+                return 2;
+            }
+            std::fprintf(stderr, "[opt-placement] cost active, preset=rtx4070ti\n");
+        }
         kv_el.set_source(&el_experts);
         for (auto& k : kv_els) k->set_source(&el_experts);
         if (model.stager) eng.set_graphs(false);   // the SSD tier syncs the stream at every MoE layer

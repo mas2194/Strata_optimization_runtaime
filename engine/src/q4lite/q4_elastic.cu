@@ -2,6 +2,9 @@
 #include "q4_elastic.hpp"
 #include "q4_bw.hpp"
 #include "q4_halo.hpp"
+#ifdef Q4LITE_HAVE_OPT_PLACEMENT
+#include "strata/opt/elastic_placement.hpp"
+#endif
 
 #include "strata/core/vmm.hpp"
 #include "strata/platform/direct_file.hpp"
@@ -137,6 +140,11 @@ struct ElasticExperts::Impl {
     uint64_t kv_reserve = 0;
     std::string usage_path;
     bool track_on = false;
+#ifdef Q4LITE_HAVE_OPT_PLACEMENT
+    bool opt_cost_placement = false;
+    uint64_t opt_attempted = 0, opt_rejected = 0;
+    double opt_copy_us = 0.0;
+#endif
 
     uint64_t prefix_bytes(int64_t mapped, uint64_t G) const { return std::min<uint64_t>(total, static_cast<uint64_t>(mapped) * G); }
 
@@ -187,6 +195,13 @@ void ElasticExperts::release() {
         std::printf("usage tracking: %llu rounds, %llu swaps, %.1f %% of the routed experts were on the card (first round %.1f %%, now %.1f %%)\n", static_cast<unsigned long long>(p_->rounds), static_cast<unsigned long long>(p_->swaps),
                     p_->picks ? 100.0 * static_cast<double>(p_->picks_card) / static_cast<double>(p_->picks) : 0.0, p_->picks_first ? 100.0 * static_cast<double>(p_->picks_card_first) / static_cast<double>(p_->picks_first) : 0.0, p_->picks_last ? 100.0 * static_cast<double>(p_->picks_card_last) / static_cast<double>(p_->picks_last) : 0.0);
     }
+#ifdef Q4LITE_HAVE_OPT_PLACEMENT
+    if (p_->track_on && p_->rounds && p_->opt_cost_placement)
+        std::fprintf(stderr, "[opt-placement] rounds=%llu candidates=%llu rejected=%llu swaps=%llu real_copy_ms=%.3f\n",
+            static_cast<unsigned long long>(p_->rounds), static_cast<unsigned long long>(p_->opt_attempted),
+            static_cast<unsigned long long>(p_->opt_rejected), static_cast<unsigned long long>(p_->swaps),
+            p_->opt_copy_us / 1000.0);
+#endif
     if (p_->track_on && p_->tokens_seen >= 256 && !p_->usage_path.empty()) usage_save(p_->usage_path, p_->longterm, p_->total, p_->lt_tokens);
     if (!p_->n_ssd && p_->arena_hi && !p_->quiet) std::printf("drive reads of experts: 0 (every expert was in VRAM or pinned RAM)\n");
     if (p_->n_ssd && p_->st_calls && !p_->quiet) std::printf("%s\n", report().c_str());   // what the SSD tier did over the run
@@ -497,6 +512,9 @@ bool ElasticExperts::init(const Q4File& f, GpuModel& model, const ElasticOptions
     if (I.n_ssd) model.stager = this;
     if (!I.halo_uma && opt.swaps_per_round > 0 && I.arena) {   // the usage tracking: only where there is a RAM tier to swap with (the host copy exists; disabled on Strix Halo UMA where carve-out and GTT share LPDDR5X)
         I.swaps_per_round = opt.swaps_per_round;
+#ifdef Q4LITE_HAVE_OPT_PLACEMENT
+        I.opt_cost_placement = opt.opt_cost_placement;
+#endif
         I.usage_path = opt.usage_path;
         I.score.assign(n, 0.0f);
         if (I.longterm.size() != n) { I.longterm.assign(n, 0.0f); I.lt_tokens = 0.0f; }
@@ -716,10 +734,28 @@ bool ElasticExperts::tick(int n_tokens, cudaStream_t s, std::string& err) {
             const uint32_t A = card[i], B = host[i];
             if (!(I.score[B] >= 1.0f && I.score[B] > I.score[A] * 1.5f + 0.5f)) break;
             const size_t sz = static_cast<size_t>(kv.first);
+#ifdef Q4LITE_HAVE_OPT_PLACEMENT
+            std::chrono::steady_clock::time_point opt_copy_start;
+            if (I.opt_cost_placement) {
+                ++I.opt_attempted;
+                const auto gate = opt::elastic_placement_estimate(sz, I.score[A], I.score[B], tk);
+                if (!gate.admit) {
+                    ++I.opt_rejected;
+                    // Within a size class later pairs have no larger score surplus.
+                    break;
+                }
+                opt_copy_start = std::chrono::steady_clock::now();
+            }
+#endif
             std::memcpy(I.swap_stage, I.ap(I.off[B]), sz);                                                    // the hot expert's bytes out of the RAM tier
             e = cudaMemcpy(I.ap(I.off[B]), I.range.base() + I.off[A], sz, cudaMemcpyDeviceToHost);             // the cold expert from the card into that slot
             if (e == cudaSuccess) e = cudaMemcpy(I.range.base() + I.off[A], I.swap_stage, sz, cudaMemcpyHostToDevice);   // the hot expert into the card slot
             if (e != cudaSuccess) { err = cu_msg(e, "expert swap"); return false; }
+#ifdef Q4LITE_HAVE_OPT_PLACEMENT
+            if (I.opt_cost_placement)
+                I.opt_copy_us += std::chrono::duration<double, std::micro>(
+                    std::chrono::steady_clock::now() - opt_copy_start).count();
+#endif
             std::swap(I.off[A], I.off[B]);
             std::swap(I.end[A], I.end[B]);
             ++done;
