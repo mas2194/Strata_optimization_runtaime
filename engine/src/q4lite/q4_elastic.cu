@@ -1138,9 +1138,12 @@ bool ElasticExperts::tick(int n_tokens, cudaStream_t s, std::string& err) {
     Impl& I = *p_;
 #ifdef Q4LITE_HAVE_OPT_PLACEMENT
     if (I.live_policy) {
+        I.tokens_pending += I.prev_n;
+        I.prev_n = n_tokens;
         if (I.live_complete && !run_live_policy(s, err)) return false;
         I.live_complete = false;
-        I.live_capture = (++I.live_step % 8 == 0);  // f_moe collects only single-token or committed anchor rows
+        I.live_capture = (++I.live_step % 32 == 0);  // sample 1 in 32 steps so 96.9% of steps stay in CUDA Graphs
+        return true;  // d_usage is harvested inside run_live_policy(); skip duplicate 32-call sync below
     }
 #endif
     if (!I.track_on) return true;
@@ -1489,6 +1492,35 @@ bool ElasticExperts::run_live_policy(cudaStream_t s, std::string& err) {
     const auto can_admit = [&](size_t k) {
         return (I.is_ssd.empty() || !I.is_ssd[k]) && I.off[k] >= std::max(prefix, I.arena_lo) && I.end[k] <= I.arena_hi;
     };
+    // Harvest all-token GPU usage counters (d_usage) without an extra stream sync
+    // so swap decisions use true all-token hotness instead of a single sampled token.
+    if (I.track_on && I.m->d_usage) {
+        const size_t n_tot = static_cast<size_t>(I.n_exp_total);
+        cudaError_t ue = cudaMemcpyAsync(I.h_delta.data(), I.m->d_usage, n_tot * sizeof(float), cudaMemcpyDeviceToHost, s);
+        if (ue == cudaSuccess) ue = cudaMemsetAsync(I.m->d_usage, 0, n_tot * sizeof(float), s);
+        if (ue == cudaSuccess) ue = cudaStreamSynchronize(s);
+        if (ue != cudaSuccess) { err = cu_msg(ue, "opt-live usage readback"); return false; }
+        const float tk = static_cast<float>(std::max(1.0, I.tokens_pending));
+        const float ds = std::pow(kDecayShort, tk), dl = std::pow(kDecayLong, tk);
+        double picks = 0, on_card = 0;
+        for (size_t k = 0; k < n_tot; ++k) {
+            const float d = I.h_delta[k];
+            I.score[k] = I.score[k] * ds + d;
+            I.longterm[k] = I.longterm[k] * dl + d;
+            picks += d;
+            if (I.end[k] <= prefix) on_card += d;
+        }
+        I.lt_tokens = I.lt_tokens * dl + tk;
+        I.tokens_seen += I.tokens_pending;
+        I.picks += static_cast<uint64_t>(picks);
+        I.picks_card += static_cast<uint64_t>(on_card);
+        I.picks_last = static_cast<uint64_t>(picks);
+        I.picks_card_last = static_cast<uint64_t>(on_card);
+        if (I.rounds == 0) { I.picks_first = static_cast<uint64_t>(picks); I.picks_card_first = static_cast<uint64_t>(on_card); }
+        ++I.rounds;
+        I.tokens_pending = 0;
+        I.calls_since = 0;
+    }
     bool changed = false;
     std::vector<opt::ExpertKey> ssd_next;
     for (auto& v : I.live_recent) v *= 0.95f;
@@ -1521,7 +1553,8 @@ bool ElasticExperts::run_live_policy(cudaStream_t s, std::string& err) {
             const opt::ExpertKey key{layer, static_cast<uint16_t>(i)};
             state.resident_experts.insert(key);
             // Protect currently selected slabs and the tail reserved for dynamic KV.
-            state.cache_metadata.emplace(key, opt::CacheSlotInfo{key, I.live_recent[k], I.live_step, 0,
+            const float slot_score = (I.track_on && k < I.score.size()) ? I.score[k] : I.live_recent[k];
+            state.cache_metadata.emplace(key, opt::CacheSlotInfo{key, slot_score, I.live_step, 0,
                                                                       mark[i] != 0 || I.end[k] > cap});
         }
         state.vram_cache_capacity_slots = state.resident_experts.size();
@@ -1638,6 +1671,12 @@ bool ElasticExperts::run_live_policy(cudaStream_t s, std::string& err) {
                 ++I.live_unapplied;
                 continue;
             }
+            // Hysteresis against all-token GPU counts: never evict a genuinely hotter VRAM expert.
+            if (I.track_on && A < I.score.size() && B < I.score.size() &&
+                !(I.score[B] >= 1.0f && I.score[B] > I.score[A] * 1.25f + 0.5f)) {
+                ++I.live_unapplied;
+                continue;
+            }
             if (!swap(A, B, false)) return false;
             mark[action.admit_key.expert_id] = 1;
         }
@@ -1655,7 +1694,9 @@ bool ElasticExperts::run_live_policy(cudaStream_t s, std::string& err) {
                 else ++I.live_unapplied;
                 continue;
             }
-            if (!can_admit(B)) { ++I.live_unapplied; continue; }
+            // Only perform speculative RAM->VRAM prefetch swaps when this layer actually has
+            // an idle PCIe window (CPU offload active); otherwise speculative swaps thrash VRAM.
+            if (!allow_layer_dispatch || !can_admit(B)) { ++I.live_unapplied; continue; }
             size_t A = I.off.size();
             for (int j = 0; j < E; ++j) {
                 const size_t k = base + j;

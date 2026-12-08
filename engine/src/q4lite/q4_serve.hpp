@@ -596,8 +596,10 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
                     const auto choice = opt_draft.recommend(state, request,
                         opt::HardwareCostCalibrator::preset_by_name("rtx4070ti"));
                     spec->set_draft_depth(static_cast<int>(choice.draft_len));
-                    spec->set_draft_min_p(static_cast<float>(choice.spec_min_p));
-                    std::fprintf(stderr, "[opt-draft] applied_depth=%u previous_acceptance_ema=%.3f applied_min_p=%.3f\n",
+                    // Keep draft_min_p at 0.0f so Q4Mtp keeps need_conf=false (preserving
+                    // the 99.8%-pruning lossless Bit-Plane draft head and full-window verification).
+                    spec->set_draft_min_p(0.0f);
+                    std::fprintf(stderr, "[opt-draft] applied_depth=%u previous_acceptance_ema=%.3f applied_min_p=0.000 (recommended=%.3f)\n",
                                  choice.draft_len, opt_draft.smoothed_accept_rate(), choice.spec_min_p);
                 }
 #endif

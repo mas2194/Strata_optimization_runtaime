@@ -28,7 +28,7 @@ def main() -> int:
     parser.add_argument("--draft-adapt", action="store_true")
     parser.add_argument("--mtp-file", type=Path)
     parser.add_argument("--port", type=int, default=18095)
-    parser.add_argument("--vram-reserve", type=int, default=2048, metavar="MiB")
+    parser.add_argument("--vram-reserve", type=int, default=1024, metavar="MiB")
     args = parser.parse_args()
     if not 1024 <= args.port <= 65535 or args.vram_reserve < 0:
         parser.error("port must be 1024..65535 and VRAM reserve must be nonnegative")

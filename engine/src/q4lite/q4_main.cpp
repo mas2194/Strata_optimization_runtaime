@@ -498,9 +498,15 @@ int main(int argc, char** argv) {
         const auto decision = strata::opt::UnifiedMemoryArbiter::optimize(in, hw);
         if (decision.effective_tok_per_sec <= 0.0) { std::fprintf(stderr, "opt-memory: no feasible plan\n"); return 2; }
         using K = strata::opt::KvQuantFormat;
-        o.kv_format = decision.kv_format == K::INT8 ? 1 : decision.kv_format == K::K8V4 ? 3 : 4;
+        const uint64_t avail_after_dense = in.total_vram_bytes > in.dense_and_runtime_bytes
+                                               ? in.total_vram_bytes - in.dense_and_runtime_bytes
+                                               : 0;
+        const bool kv_is_heavy = avail_after_dense > 0 && in.kv_int8_bytes * 7 > avail_after_dense;
+        if (kv_is_heavy) {
+            o.kv_format = decision.kv_format == K::INT8 ? 1 : decision.kv_format == K::K8V4 ? 3 : 4;
+        }
         if (!decision.enable_mtp) o.mtp.clear();
-        else o.spec = static_cast<int>(decision.draft_depth);
+        else if (!o.spec_set) o.spec = static_cast<int>(decision.draft_depth);
         const double budget = decision.expert_cache_slots * static_cast<double>(in.expert_blob_bytes) / 1073741824.0;
         // Let ElasticExperts::init() map all remaining free VRAM above floor_bytes
         // (matching main) instead of artificially clamping o.vram_budget_gb down.
@@ -795,7 +801,7 @@ int main(int argc, char** argv) {
         if (!o.live_policy.empty()) {
             // Preserve CUDA Graphs on normal steps; Q4Engine only falls back to
             // eager execution on steps where route capture or live dispatch is active.
-            std::fprintf(stderr, "[opt-live] active policy=%s interval=8 cuda_cpu_dag=%d graphs=1 eager_mtp=%d\n",
+            std::fprintf(stderr, "[opt-live] active policy=%s interval=32 cuda_cpu_dag=%d graphs=1 eager_mtp=%d\n",
                          o.live_policy.c_str(), o.opt_async_overlap, !o.mtp.empty());
         }
         kv_el.set_source(&el_experts);
