@@ -4,6 +4,11 @@
 #include "q4_halo.hpp"
 #ifdef Q4LITE_HAVE_OPT_PLACEMENT
 #include "strata/opt/elastic_placement.hpp"
+#include "strata/opt/execution_policy.hpp"
+#include "strata/opt/hardware_cost_model.hpp"
+#include "strata/opt/prefetch_controller.hpp"
+#include "strata/opt/ssd_prefetch_gate.hpp"
+#include <fstream>
 #endif
 
 #include "strata/core/vmm.hpp"
@@ -144,6 +149,19 @@ struct ElasticExperts::Impl {
     bool opt_cost_placement = false;
     uint64_t opt_attempted = 0, opt_rejected = 0;
     double opt_copy_us = 0.0;
+    std::unique_ptr<opt::ExecutionPolicy> live_policy;
+    opt::PrefetchController live_prefetch;
+    opt::SsdPrefetchGate live_ssd_gate;
+    opt::HardwareCostModel live_cost;
+    std::ofstream live_trace;
+    int* live_ids = nullptr;
+    float* live_weights = nullptr;
+    std::vector<float> live_recent;
+    int live_top_k = 0, live_layers = 0;
+    bool live_capture = false, live_complete = false;
+    uint64_t live_step = 0, live_plans = 0, live_swaps = 0, live_ram_prefetch = 0, live_ssd_prefetch = 0;
+    uint64_t live_unapplied = 0, live_cpu_requested = 0, live_pcie_requested = 0;
+    double live_solver_us = 0.0, live_copy_us = 0.0;
 #endif
 
     uint64_t prefix_bytes(int64_t mapped, uint64_t G) const { return std::min<uint64_t>(total, static_cast<uint64_t>(mapped) * G); }
@@ -196,6 +214,13 @@ void ElasticExperts::release() {
                     p_->picks ? 100.0 * static_cast<double>(p_->picks_card) / static_cast<double>(p_->picks) : 0.0, p_->picks_first ? 100.0 * static_cast<double>(p_->picks_card_first) / static_cast<double>(p_->picks_first) : 0.0, p_->picks_last ? 100.0 * static_cast<double>(p_->picks_card_last) / static_cast<double>(p_->picks_last) : 0.0);
     }
 #ifdef Q4LITE_HAVE_OPT_PLACEMENT
+    if (p_->live_policy)
+        std::fprintf(stderr, "[opt-live] policy=%s plans=%llu swaps=%llu ram_prefetch=%llu ssd_prefetch=%llu unsupported_cpu=%llu native_host_path_requests=%llu skipped=%llu solver_ms=%.3f copy_ms=%.3f\n",
+            p_->live_policy->name().c_str(), static_cast<unsigned long long>(p_->live_plans),
+            static_cast<unsigned long long>(p_->live_swaps), static_cast<unsigned long long>(p_->live_ram_prefetch),
+            static_cast<unsigned long long>(p_->live_ssd_prefetch), static_cast<unsigned long long>(p_->live_cpu_requested),
+            static_cast<unsigned long long>(p_->live_pcie_requested), static_cast<unsigned long long>(p_->live_unapplied),
+            p_->live_solver_us / 1000.0, p_->live_copy_us / 1000.0);
     if (p_->track_on && p_->rounds && p_->opt_cost_placement)
         std::fprintf(stderr, "[opt-placement] rounds=%llu candidates=%llu rejected=%llu swaps=%llu real_copy_ms=%.3f\n",
             static_cast<unsigned long long>(p_->rounds), static_cast<unsigned long long>(p_->opt_attempted),
@@ -206,6 +231,12 @@ void ElasticExperts::release() {
     if (!p_->n_ssd && p_->arena_hi && !p_->quiet) std::printf("drive reads of experts: 0 (every expert was in VRAM or pinned RAM)\n");
     if (p_->n_ssd && p_->st_calls && !p_->quiet) std::printf("%s\n", report().c_str());   // what the SSD tier did over the run
     cudaDeviceSynchronize();
+#ifdef Q4LITE_HAVE_OPT_PLACEMENT
+    if (p_->live_ids) { cudaFreeHost(p_->live_ids); p_->live_ids = nullptr; }
+    if (p_->live_weights) { cudaFreeHost(p_->live_weights); p_->live_weights = nullptr; }
+    p_->live_policy.reset();
+    if (p_->live_trace.is_open()) p_->live_trace.close();
+#endif
     p_->range.release();
     for (auto& sg : p_->evict_segs) if (sg.ptr) cudaFreeHost(sg.ptr);
     p_->evict_segs.clear();
@@ -528,6 +559,33 @@ bool ElasticExperts::init(const Q4File& f, GpuModel& model, const ElasticOptions
     if (!opt.quiet)
         std::printf("q4lite tier: %lld of %lld MiB of experts on the card (%.1f %% of the experts), the rest in pinned RAM; floor %llu MiB, %.1f s\n", static_cast<long long>(P >> 20),
                     static_cast<long long>(I.total >> 20), 100.0 * resident_fraction(), static_cast<unsigned long long>(opt.floor_bytes >> 20), s);
+#ifdef Q4LITE_HAVE_OPT_PLACEMENT
+    if (!opt.live_policy.empty()) {
+        if (!I.track_on || model.cfg.top_k <= 0 || model.cfg.n_layers <= 0 || model.cfg.n_exp <= 0) {
+            err = "live opt policy requires an elastic GPU/host tier and route tracking";
+            return false;
+        }
+        try { I.live_policy = opt::create_policy_by_name(opt.live_policy); }
+        catch (const std::exception& ex) { err = ex.what(); return false; }
+        if (I.live_policy->type() == opt::PolicyType::ORACLE) { err = "oracle requires future routes and is offline only"; return false; }
+        I.live_cost = opt::HardwareCostCalibrator::preset_by_name("rtx4070ti");
+        I.live_cost.avg_expert_bytes = I.total / n;
+        I.live_top_k = model.cfg.top_k;
+        I.live_layers = model.cfg.n_layers;
+        I.live_recent.assign(n, 0.0f);
+        const size_t count = static_cast<size_t>(I.live_top_k) * I.live_layers;
+        if (cudaMallocHost(reinterpret_cast<void**>(&I.live_ids), count * sizeof(int)) != cudaSuccess ||
+            cudaMallocHost(reinterpret_cast<void**>(&I.live_weights), count * sizeof(float)) != cudaSuccess) {
+            err = "could not allocate pinned live route buffers";
+            return false;
+        }
+        if (!opt.live_trace.empty()) {
+            if (std::filesystem::exists(opt.live_trace)) { err = "--opt-trace-out already exists"; return false; }
+            I.live_trace.open(opt.live_trace);
+            if (!I.live_trace) { err = "could not open --opt-trace-out"; return false; }
+        }
+    }
+#endif
     return true;
 }
 
@@ -681,6 +739,13 @@ void ElasticExperts::give(const std::vector<unsigned long long>& chunks) {
 // with cold experts of the card prefix (same slab size, so the slots stay as they are).  The expert on the card goes to the RAM tier's slot first (device to host), then the hot one is copied in.
 bool ElasticExperts::tick(int n_tokens, cudaStream_t s, std::string& err) {
     Impl& I = *p_;
+#ifdef Q4LITE_HAVE_OPT_PLACEMENT
+    if (I.live_policy) {
+        if (I.live_complete && !run_live_policy(s, err)) return false;
+        I.live_complete = false;
+        I.live_capture = n_tokens == 1 && (++I.live_step % 8 == 1);
+    }
+#endif
     if (!I.track_on) return true;
     I.tokens_pending += I.prev_n;
     I.prev_n = n_tokens;
@@ -712,6 +777,9 @@ bool ElasticExperts::tick(int n_tokens, cudaStream_t s, std::string& err) {
     ++I.rounds;
     I.tokens_pending = 0;
     I.calls_since = 0;
+#ifdef Q4LITE_HAVE_OPT_PLACEMENT
+    if (I.live_policy) return true;  // Never mix upstream's placement decisions into the new policy mode.
+#endif
     if (I.swaps_per_round <= 0 || I.tokens_seen < 16) return true;
 
     // candidates by slab size: card experts of the prefix (not the tail the KV may still take), RAM-tier experts of the pinned copy
@@ -768,6 +836,172 @@ bool ElasticExperts::tick(int n_tokens, cudaStream_t s, std::string& err) {
     return true;
 }
 
+bool ElasticExperts::wants_live_routes() const {
+#ifdef Q4LITE_HAVE_OPT_PLACEMENT
+    return p_->live_capture;
+#else
+    return false;
+#endif
+}
+
+bool ElasticExperts::capture_live_route(int layer, const int* ids, const float* weights, cudaStream_t s, std::string& err) {
+#ifdef Q4LITE_HAVE_OPT_PLACEMENT
+    Impl& I = *p_;
+    if (!I.live_capture) return true;
+    const size_t offset = static_cast<size_t>(layer) * I.live_top_k;
+    auto rc = cudaMemcpyAsync(I.live_ids + offset, ids, I.live_top_k * sizeof(int), cudaMemcpyDeviceToHost, s);
+    if (rc == cudaSuccess)
+        rc = cudaMemcpyAsync(I.live_weights + offset, weights, I.live_top_k * sizeof(float), cudaMemcpyDeviceToHost, s);
+    if (rc != cudaSuccess) { err = cu_msg(rc, "opt-live routing copy"); return false; }
+    I.live_complete = layer + 1 == I.live_layers;
+#else
+    (void)layer; (void)ids; (void)weights; (void)s; (void)err;
+#endif
+    return true;
+}
+
+bool ElasticExperts::run_live_policy(cudaStream_t s, std::string& err) {
+#ifdef Q4LITE_HAVE_OPT_PLACEMENT
+    Impl& I = *p_;
+    auto rc = cudaStreamSynchronize(s);
+    if (rc != cudaSuccess) { err = cu_msg(rc, "opt-live synchronize"); return false; }
+    const uint64_t prefix = I.prefix_bytes(mapped_, gran_);
+    const uint64_t reserve = bw::elastic_on() ? std::min<uint64_t>(I.kv_reserve, prefix / 4) : I.kv_reserve;
+    const uint64_t cap = prefix > reserve ? prefix - reserve : 0;
+    const int E = I.n_exp;
+    const auto index = [E](opt::ExpertKey k) { return static_cast<size_t>(k.layer_id) * E + k.expert_id; };
+    const auto valid = [&I, E](opt::ExpertKey k) { return k.layer_id < I.live_layers && k.expert_id < E; };
+    const auto can_admit = [&](size_t k) {
+        return (I.is_ssd.empty() || !I.is_ssd[k]) && I.off[k] >= prefix && I.end[k] <= I.arena_hi;
+    };
+    bool changed = false;
+    std::vector<opt::ExpertKey> ssd_next;
+    for (auto& v : I.live_recent) v *= 0.95f;
+    for (int l = 0; l < I.live_layers; ++l) {
+        const size_t base = static_cast<size_t>(l) * E;
+        const auto layer = static_cast<uint16_t>(l);
+        opt::ExpertRequest req;
+        req.step_index = I.live_step;
+        req.layer_id = layer;
+        std::vector<opt::ExpertKey> routed;
+        auto mark = std::vector<uint8_t>(E, 0);
+        for (int j = 0; j < I.live_top_k; ++j) {
+            const size_t i = static_cast<size_t>(l) * I.live_top_k + j;
+            const int id = I.live_ids[i];
+            if (id < 0 || id >= E || mark[id]) continue;
+            mark[id] = 1;
+            const opt::ExpertKey key{layer, static_cast<uint16_t>(id)};
+            routed.push_back(key);
+            I.live_recent[base+id] += 1.0f;
+            req.routed_experts.push_back({key, I.live_weights[i], static_cast<uint64_t>(I.m->experts[base+id].body_bytes)});
+        }
+        if (routed.empty()) continue;
+        opt::RuntimeState state;
+        state.step_index = I.live_step;
+        state.total_layers = I.live_layers;
+        state.experts_per_layer = E;
+        for (int i = 0; i < E; ++i) {
+            const size_t k = base + i;
+            if (I.end[k] > prefix) continue;
+            const opt::ExpertKey key{layer, static_cast<uint16_t>(i)};
+            state.resident_experts.insert(key);
+            // Protect currently selected slabs and the tail reserved for dynamic KV.
+            state.cache_metadata.emplace(key, opt::CacheSlotInfo{key, I.live_recent[k], I.live_step, 0,
+                                                                      mark[i] != 0 || I.end[k] > cap});
+        }
+        state.vram_cache_capacity_slots = state.resident_experts.size();
+        state.future_horizon_probs = I.live_prefetch.predict_future_probs(layer, routed, 8);
+        I.live_prefetch.observe_routing(layer, routed);
+        const auto t0 = std::chrono::steady_clock::now();
+        const opt::ExecutionPlan plan = I.live_policy->optimize(state, req, I.live_cost);
+        const double solver = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now()-t0).count();
+        ++I.live_plans;
+        I.live_solver_us += solver;
+        for (const auto& a : plan.assignments) {
+            // Q4 Lite's existing NVIDIA kernels keep their own host/VRAM
+            // execution path. Count but do not pretend to execute CPU decisions.
+            I.live_cpu_requested += a.target == opt::ExecutionTarget::CPU_POOL;
+            I.live_pcie_requested += a.target == opt::ExecutionTarget::GPU_PCIE_STREAM;
+        }
+        const uint64_t old_swaps = I.live_swaps, old_pf = I.live_ram_prefetch;
+        auto swap = [&](size_t A, size_t B, bool prefetch) {
+            const size_t sz = I.m->experts[A].body_bytes;
+            const auto t1 = std::chrono::steady_clock::now();
+            std::memcpy(I.swap_stage, I.ap(I.off[B]), sz);
+            auto e = cudaMemcpy(I.ap(I.off[B]), I.range.base()+I.off[A], sz, cudaMemcpyDeviceToHost);
+            if (e == cudaSuccess) e = cudaMemcpy(I.range.base()+I.off[A], I.swap_stage, sz, cudaMemcpyHostToDevice);
+            if (e != cudaSuccess) { err = cu_msg(e, "opt-live expert swap"); return false; }
+            std::swap(I.off[A], I.off[B]); std::swap(I.end[A], I.end[B]);
+            I.live_copy_us += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now()-t1).count();
+            ++I.swaps;
+            if (prefetch) ++I.live_ram_prefetch;
+            else ++I.live_swaps;
+            changed = true;
+            return true;
+        };
+        for (const auto& action : plan.cache_swaps) {
+            const size_t A = index(action.evict_key), B = index(action.admit_key);
+            if (action.evict_key.layer_id != layer || action.admit_key.layer_id != layer ||
+                !valid(action.evict_key) || !valid(action.admit_key) || mark[action.evict_key.expert_id] ||
+                I.end[A] > cap || !can_admit(B) || I.m->experts[A].body_bytes != I.m->experts[B].body_bytes) {
+                ++I.live_unapplied;
+                continue;
+            }
+            if (!swap(A, B, false)) return false;
+            mark[action.admit_key.expert_id] = 1;
+        }
+        for (const auto& key : plan.prefetch_queue) {
+            if (key.layer_id != layer || !valid(key)) { ++I.live_unapplied; continue; }
+            const size_t B = index(key);
+            if (I.end[B] <= prefix) continue;
+            if (!I.is_ssd.empty() && I.is_ssd[B]) {
+                if (I.slot_of[B] >= 0) continue;
+                const auto it = state.future_horizon_probs.empty() ? nullptr : &state.future_horizon_probs[0];
+                const auto q = it ? it->find(key) : decltype(it->find(key)){};
+                const double prob = it && q != it->end() ? q->second : 0.0;
+                if (ssd_next.size() < 4 && I.live_ssd_gate.evaluate({key, prob, static_cast<uint64_t>(I.m->experts[B].body_bytes)}, {}).should_prefetch)
+                    ssd_next.push_back(key);
+                else ++I.live_unapplied;
+                continue;
+            }
+            if (!can_admit(B)) { ++I.live_unapplied; continue; }
+            size_t A = I.off.size();
+            for (int j = 0; j < E; ++j) {
+                const size_t k = base + j;
+                if (!mark[j] && I.end[k] <= cap && I.m->experts[k].body_bytes == I.m->experts[B].body_bytes &&
+                    (A == I.off.size() || I.live_recent[k] < I.live_recent[A])) A = k;
+            }
+            if (A == I.off.size()) { ++I.live_unapplied; continue; }
+            if (!swap(A, B, true)) return false;
+            mark[key.expert_id] = 1;
+        }
+        if (I.live_trace.is_open()) {
+            I.live_trace << "{\"step\":" << I.live_step << ",\"layer\":" << l
+                         << ",\"routed_experts\":[";
+            for (size_t j = 0; j < routed.size(); ++j)
+                I.live_trace << (j ? ",[" : "[") << l << ',' << routed[j].expert_id << ']';
+            I.live_trace << "],\"solver_us\":" << solver << ",\"actual_swaps\":" << I.live_swaps - old_swaps
+                         << ",\"actual_ram_prefetch\":" << I.live_ram_prefetch - old_pf << "}\n";
+        }
+    }
+    if (changed && !I.publish(prefix, err)) return false;
+    // Use the existing disk ring and the branch's gate. This is real SSD IO
+    // before the next step, not the hypothetical async-overlap backend.
+    for (const auto& key : ssd_next) {
+        if (I.slot_of[index(key)] >= 0) continue;
+        const int id = key.expert_id;
+        auto e = cudaStreamSynchronize(s);
+        if (e != cudaSuccess) { err = cu_msg(e, "opt-live SSD prefetch synchronize"); return false; }
+        if (!stage_host(key.layer_id, 1, &id, s, err)) return false;
+        ++I.live_ssd_prefetch;
+    }
+    if (I.live_trace.is_open() && !I.live_trace) { err = "could not write opt live trace"; return false; }
+#else
+    (void)s; (void)err;
+#endif
+    return true;
+}
+
 bool ElasticExperts::has_ssd() const { return p_ && p_->n_ssd > 0; }
 
 uint64_t ElasticExperts::pinned_bytes() const {
@@ -778,7 +1012,6 @@ uint64_t ElasticExperts::pinned_bytes() const {
 bool ElasticExperts::stage(int il, int n_pairs, const int* d_ridx, cudaStream_t s, std::string& err) {
     Impl& I = *p_;
     if (I.n_ssd == 0) return true;
-    const auto t0 = std::chrono::steady_clock::now();
     if (static_cast<size_t>(n_pairs) > I.ridx_cap) {
         if (I.ridx_host) cudaFreeHost(I.ridx_host);
         I.ridx_cap = static_cast<size_t>(std::max(n_pairs, 4096));
@@ -787,13 +1020,20 @@ bool ElasticExperts::stage(int il, int n_pairs, const int* d_ridx, cudaStream_t 
     cudaError_t e = cudaMemcpyAsync(I.ridx_host, d_ridx, static_cast<size_t>(n_pairs) * sizeof(int), cudaMemcpyDeviceToHost, s);
     if (e == cudaSuccess) e = cudaStreamSynchronize(s);
     if (e != cudaSuccess) { err = cu_msg(e, "SSD tier: routing read-back"); return false; }
+    return stage_host(il, n_pairs, I.ridx_host, s, err);
+}
+
+bool ElasticExperts::stage_host(int il, int n_pairs, const int* ids, cudaStream_t s, std::string& err) {
+    Impl& I = *p_;
+    const auto t0 = std::chrono::steady_clock::now();
+    cudaError_t e;
     const int E = I.n_exp;
     ++I.tick;
     ++I.st_calls;
     std::vector<uint8_t> seen(static_cast<size_t>(E), 0);
     std::vector<uint32_t> miss;
     for (int i = 0; i < n_pairs; ++i) {
-        const int ex = I.ridx_host[i];
+        const int ex = ids[i];
         if (ex < 0 || ex >= E || seen[static_cast<size_t>(ex)]) continue;
         seen[static_cast<size_t>(ex)] = 1;
         const uint32_t k = static_cast<uint32_t>(il) * static_cast<uint32_t>(E) + static_cast<uint32_t>(ex);

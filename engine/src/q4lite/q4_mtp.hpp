@@ -122,6 +122,7 @@ public:
     enum class DecodeEnd { Done, Stopped, Cancel, NeedPlain };
     SpecDecoder(Q4Engine& e, Q4Mtp& m, int K);
     ~SpecDecoder();
+    void set_draft_depth(int k) { if (k >= 1 && k <= 8) K_ = k; }
     bool force_host = false;               // the host-accept cycle even for greedy requests (tests)
     void reset();                          // the engine was reset: the drafter starts empty
     void resume_at(int start);             // a request resumes at position `start` of the resident state: keeps the drafter when it covers exactly that, else resets it

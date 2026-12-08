@@ -34,6 +34,12 @@
 #include "q4_moe_cpu_rdna23.hpp"
 #include "strata/core/rdna23_opt.hpp"
 #include "q4_halo.hpp"
+#ifdef Q4LITE_HAVE_OPT_PLACEMENT
+#include "strata/opt/unified_memory_arbiter.hpp"
+#include "strata/opt/layer_cache_allocator.hpp"
+#include "strata/opt/telemetry_tracer.hpp"
+#include "strata/opt/hardware_cost_model.hpp"
+#endif
 
 #ifdef _WIN32
 #include <io.h>
@@ -115,6 +121,9 @@ struct Opts {
     int ring_slots = 0;                 // --ring-slots N: slots of the SSD tier's pinned ring (default 1024)
     std::string ple_io = "auto";         // --ple-io auto|direct|ram|mmap: the PLE (engram) table. auto: locked in RAM when it fits the RAM left after the experts, else read from the drive; direct: always the drive; ram: always RAM
     long long test_pin_limit_mib = 0;   // --test-pin-limit-mib N: test hook, a pinned request above N MiB fails (the fail-soft shrink of the RAM tier)
+    std::string live_policy, live_trace;
+    bool opt_memory_auto = false, opt_draft_adapt = false;
+    std::string opt_layer_profile;
     bool opt_cost_placement = false;     // --opt-placement stock|cost
     int usage_swaps = 64;               // --usage-swaps N: swaps per round of the runtime expert usage tracking (0 = off)
     std::string usage_profile = "auto"; // --usage-profile PATH|auto|off: the per-user profile of the experts the runs really used (auto: STRATA_HOME/q4lite-usage/<model file>.bin)
@@ -178,6 +187,11 @@ bool parse_args(int argc, char** argv, Opts& o) {
         else if (a == "--kv-init-cells") { o.kv_init_cells = std::atoi(next()); o.kv_init_set = true; }
         else if (a == "--ram-budget-mib") o.ram_budget_mib = std::atoll(next());
         else if (a == "--ple-io") o.ple_io = next();
+        else if (a == "--opt-layer-profile") { o.opt_layer_profile = next(); if (o.opt_layer_profile.empty()) return false; }
+        else if (a == "--opt-memory-auto") o.opt_memory_auto = true;
+        else if (a == "--opt-draft-adapt") o.opt_draft_adapt = true;
+        else if (a == "--opt-policy") { o.live_policy = next(); if (o.live_policy.empty()) return false; }
+        else if (a == "--opt-trace-out") { o.live_trace = next(); if (o.live_trace.empty()) return false; }
         else if (a == "--opt-placement") {
             const std::string v = next();
             if (v != "stock" && v != "cost") { std::fprintf(stderr, "--opt-placement must be stock or cost\n"); return false; }
@@ -317,9 +331,20 @@ int main(int argc, char** argv) {
     Opts o;
     if (!parse_args(argc, argv, o)) return 2;
 #ifndef Q4LITE_HAVE_OPT_PLACEMENT
-    if (o.opt_cost_placement) { std::fprintf(stderr, "--opt-placement cost requires a CUDA build with Q4LITE_OPT_RUNTIME\n"); return 2; }
+    if (o.opt_cost_placement || !o.live_policy.empty() || o.opt_memory_auto || o.opt_draft_adapt || !o.opt_layer_profile.empty()) { std::fprintf(stderr, "live optimizer requires a CUDA build with Q4LITE_OPT_RUNTIME\n"); return 2; }
 #endif
-    if (o.opt_cost_placement && o.usage_swaps <= 0) {
+    if (o.opt_draft_adapt && (!o.serve || o.parallel != 1 || o.mtp.empty() ||
+                             !o.dflash2.empty() || o.lookup > 0 || o.num_digit0 >= 0 || o.loop_passes)) {
+        std::fprintf(stderr, "--opt-draft-adapt requires single-slot --serve with MTP and no other drafter\n"); return 2;
+    }
+    if (!o.live_trace.empty() && o.live_policy.empty()) {
+        std::fprintf(stderr, "--opt-trace-out requires --opt-policy\n"); return 2;
+    }
+    if (!o.live_policy.empty() && (o.opt_cost_placement || o.parallel != 1 ||
+        !o.mtp.empty() || !o.dflash2.empty() || o.loop_passes || !o.vision.empty())) {
+        std::fprintf(stderr, "--opt-policy currently needs plain single-slot decode; disable cost, MTP, DFlash2, Loop and Vision\n"); return 2;
+    }
+    if ((o.opt_cost_placement || !o.live_policy.empty()) && o.usage_swaps <= 0) {
         std::fprintf(stderr, "--opt-placement cost requires --usage-swaps greater than zero\n");
         return 2;
     }
@@ -443,6 +468,36 @@ int main(int argc, char** argv) {
     Q4File f;
     if (!f.open(o.model, err)) { std::fprintf(stderr, "open: %s\n", err.c_str()); return 1; }
     const Manifest& man = f.man();
+#ifdef Q4LITE_HAVE_OPT_PLACEMENT
+    if (o.opt_memory_auto) {
+        strata::opt::MemoryArbiterInput in;
+        const auto& c = f.cfg();
+        const auto full = std::max<size_t>(1, std::count(c.is_full.begin(), c.is_full.end(), uint8_t{1}));
+        in.total_vram_bytes = q4_free_device_bytes(o.device);
+        in.dense_and_runtime_bytes = f.section_bytes(1) + f.section_bytes(2) +
+                                    (o.vram_reserve_mb << 20);
+        in.kv_int8_bytes = uint64_t(std::max(1, o.max_ctx)) * std::max(1, o.parallel) *
+                           full * (2 * c.kv_dim() + c.ix_dim + 32);
+        in.total_model_experts = std::max(1, man.n_moe * man.n_experts_per_layer);
+        in.expert_blob_bytes = std::max<uint64_t>(1, f.section_bytes(4) / in.total_model_experts);
+        const bool mtp_available = !o.mtp.empty() && std::filesystem::is_regular_file(o.mtp) &&
+                                   o.loop_passes < 2 && o.dflash2.empty();
+        if (!mtp_available) in.mtp_draft_vram_bytes = in.total_vram_bytes;
+        in.max_draft_depth = 3;
+        auto hw = strata::opt::HardwareCostCalibrator::preset_by_name("rtx4070ti");
+        const auto decision = strata::opt::UnifiedMemoryArbiter::optimize(in, hw);
+        if (decision.effective_tok_per_sec <= 0.0) { std::fprintf(stderr, "opt-memory: no feasible plan\n"); return 2; }
+        using K = strata::opt::KvQuantFormat;
+        o.kv_format = decision.kv_format == K::INT8 ? 1 : decision.kv_format == K::K8V4 ? 3 : 4;
+        if (!decision.enable_mtp) o.mtp.clear();
+        else o.spec = static_cast<int>(decision.draft_depth);
+        const double budget = decision.expert_cache_slots * static_cast<double>(in.expert_blob_bytes) / 1073741824.0;
+        if (o.vram_budget_gb < 0.0 || budget < o.vram_budget_gb) o.vram_budget_gb = budget;
+        std::fprintf(stderr, "[opt-memory] selected_kv=%s selected_mtp=%d selected_depth=%u expert_cap_gib=%.3f estimated_tok_s=%.2f\n",
+                     strata::opt::kv_format_name(decision.kv_format), decision.enable_mtp, decision.draft_depth,
+                     o.vram_budget_gb, decision.effective_tok_per_sec);
+    }
+#endif
     std::printf("model %s tier %s format %s geometry %s, %zu trunk tensors\n", man.model_name.c_str(), man.tier.c_str(), man.format.c_str(), man.geometry.c_str(), man.trunk.size());
     bool want_df2 = !o.dflash2.empty() && (o.draft_kind.empty() || o.draft_kind == "dflash2" || o.draft_kind == "auto");
     if (want_df2 && (!o.loop_file.empty() || o.loop_passes >= 2)) {
@@ -630,7 +685,7 @@ int main(int argc, char** argv) {
     if (vision_on && !eng.enable_mm(err)) { std::fprintf(stderr, "[vision] pictures are off: %s\n", err.c_str()); vision_on = false; }   // before the first forward: the decode graphs capture the M-RoPE table's address
     std::printf("q4lite: mixers state arena %.1f MiB for %d slot(s)\n", eng.state_bytes() / 1048576.0, eng.slots());
     ElasticExperts el_experts;
-    if (o.opt_cost_placement && el_mode != 1) {
+    if ((o.opt_cost_placement || !o.live_policy.empty() || !o.opt_layer_profile.empty()) && el_mode != 1) {
         std::fprintf(stderr, "--opt-placement cost requires elastic experts\n");
         return 2;
     }
@@ -641,6 +696,8 @@ int main(int argc, char** argv) {
         eopt.path = o.model;
         eopt.swaps_per_round = std::max(0, o.usage_swaps);
         eopt.opt_cost_placement = o.opt_cost_placement;
+        eopt.live_policy = o.live_policy;
+        eopt.live_trace = o.live_trace;
         eopt.test_pin_limit_bytes = o.test_pin_limit_mib > 0 ? static_cast<uint64_t>(o.test_pin_limit_mib) << 20 : 0;
         if (o.usage_profile == "auto") {
             const char* sh = std::getenv("STRATA_HOME");
@@ -664,6 +721,56 @@ int main(int argc, char** argv) {
         if (o.vram_budget_gb >= 0.0) eopt.vram_cap_bytes = static_cast<uint64_t>(o.vram_budget_gb * 1073741824.0);
         std::string how = "expert id order";
         if (o.expert_order != "id" && !expert_hot_order(f, eopt.order, how)) { std::fprintf(stderr, "expert order: %s\n", how.c_str()); return 1; }
+#ifdef Q4LITE_HAVE_OPT_PLACEMENT
+        if (!o.opt_layer_profile.empty()) {
+            const int L = model.cfg.n_layers, E = model.cfg.n_exp;
+            const size_t n = static_cast<size_t>(L) * E;
+            const auto seq = strata::opt::TelemetryTracer::load_oracle_trace_jsonl(o.opt_layer_profile);
+            std::vector<uint32_t> counts(n);
+            uint64_t observations = 0;
+            for (const auto& row : seq)
+                for (const auto& key : row)
+                    if (key.layer_id < L && key.expert_id < E) { ++counts[key.layer_id*E+key.expert_id]; ++observations; }
+            if (!observations) { std::fprintf(stderr, "opt-layer-profile: no valid routes\n"); return 2; }
+            std::vector<uint32_t> default_rank(n);
+            for (size_t i = 0; i < eopt.order.size(); ++i) default_rank[eopt.order[i]] = i;
+            if (eopt.order.empty()) std::iota(default_rank.begin(), default_rank.end(), 0);
+            std::vector<strata::opt::LayerRoutingProfile> profiles(L);
+            std::vector<std::vector<uint32_t>> ranked(L);
+            for (int l = 0; l < L; ++l) {
+                auto& peers = ranked[l];
+                peers.resize(E);
+                std::iota(peers.begin(), peers.end(), l * E);
+                std::sort(peers.begin(), peers.end(), [&](uint32_t a, uint32_t b) {
+                    return counts[a] == counts[b] ? default_rank[a] < default_rank[b] : counts[a] > counts[b];
+                });
+                const auto picks = std::accumulate(peers.begin(), peers.end(), uint64_t{0},
+                    [&](uint64_t acc, uint32_t i) { return acc + counts[i]; });
+                profiles[l].layer_id = static_cast<uint16_t>(l);
+                for (const auto i : peers) profiles[l].sorted_expert_probs.push_back(
+                    picks ? static_cast<double>(counts[i]) / picks : 1.0 / E);
+            }
+            const uint64_t room = freeb > eopt.floor_bytes ? freeb - eopt.floor_bytes : 0;
+            const uint64_t budget = eopt.vram_cap_bytes ? std::min(room, eopt.vram_cap_bytes) : room;
+            const uint64_t mean = std::max<uint64_t>(1, f.section_bytes(4) / std::max<size_t>(1, n));
+            const uint32_t slots = static_cast<uint32_t>(std::min<uint64_t>(n, budget / mean));
+            const auto assignment = strata::opt::LayerCacheAllocator::allocate(profiles, slots, std::min<uint32_t>(slots / std::max(1, L), 8));
+            std::vector<uint32_t> order;
+            std::vector<uint8_t> seen(n);
+            for (int i = 0; i < E; ++i) for (int l = 0; l < L; ++l) {
+                if (static_cast<uint32_t>(i) >= assignment.slots_per_layer[l]) continue;
+                const auto id = ranked[l][i]; order.push_back(id); seen[id] = 1;
+            }
+            if (eopt.order.empty()) { for (size_t i = 0; i < n; ++i) if (!seen[i]) order.push_back(i); }
+            else { for (const auto id : eopt.order) if (!seen[id]) order.push_back(id); }
+            eopt.order = std::move(order);
+            eopt.usage_path.clear();  // Do not let older native adaptive profiles override this priority order.
+            how = "opt-layer input trace";
+            const auto [lo, hi] = std::minmax_element(assignment.slots_per_layer.begin(), assignment.slots_per_layer.end());
+            std::fprintf(stderr, "[opt-layer] applied_order slots_target=%u layer_min=%u layer_max=%u observed_picks=%llu\n",
+                         slots, *lo, *hi, static_cast<unsigned long long>(observations));
+        }
+#endif
         if (!el_experts.init(f, model, eopt, err)) { std::fprintf(stderr, "elastic experts: %s\n", err.c_str()); return 1; }
         if (o.opt_cost_placement) {
             if (!model.tracker) {
@@ -671,6 +778,11 @@ int main(int argc, char** argv) {
                 return 2;
             }
             std::fprintf(stderr, "[opt-placement] cost active, preset=rtx4070ti\n");
+        }
+        if (!o.live_policy.empty()) {
+            eng.set_graphs(false);
+            std::fprintf(stderr, "[opt-live] active policy=%s interval=8 actions=VRAM-swaps,RAM-prefetch,eligible-SSD-prefetch; CPU placement and MTP control not applied\n",
+                         o.live_policy.c_str());
         }
         kv_el.set_source(&el_experts);
         for (auto& k : kv_els) k->set_source(&el_experts);
@@ -868,6 +980,10 @@ int main(int argc, char** argv) {
         const size_t sl = sc.model_base.find_last_of("/\\");
         if (sl != std::string::npos) sc.model_base = sc.model_base.substr(sl + 1);
         for (char& ch : sc.model_base) if (ch == ' ') ch = '_';
+        if (o.opt_draft_adapt && !use_mtp) {
+            std::fprintf(stderr, "--opt-draft-adapt requires MTP to actually load\n"); return 2;
+        }
+        sc.opt_draft_adapt = o.opt_draft_adapt;
         if (use_mtp) {
             sc.mtp = &mtp;
             // owner/gpu-rdna23: STRATA_RDNA23 spec-K / lookup overrides (HIP RX 7900 XT / RX 6700 XT only);

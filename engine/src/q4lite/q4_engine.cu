@@ -1111,6 +1111,10 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
     };
     auto f_inject = [&](cudaStream_t st) { gpu::hc_inject(I.h, I.y, I.raw, N, c.hc, D, st); };
     std::string stage_err;   // the SSD tier's failure (f_moe cannot return one)
+#ifdef Q4LITE_HAVE_OPT_PLACEMENT
+    auto* live_tracker = N == 1 ? dynamic_cast<ElasticExperts*>(m_->tracker) : nullptr;
+    if (live_tracker && !live_tracker->wants_live_routes()) live_tracker = nullptr;
+#endif
     auto ensure_cpu_moe = [&]() {
         if (I.cpu_moe_tried) return;
         I.cpu_moe_tried = true;
@@ -1253,6 +1257,9 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             L::gemv_f32(e.gate, c.n_exp, D, I.x, N, I.rlog, st);
             gpu::route_topk(I.rlog, N, c.n_exp, c.top_k, c.norm_topk, I.ridx, I.rw, st);
         }
+#ifdef Q4LITE_HAVE_OPT_PLACEMENT
+        if (live_tracker && !live_tracker->capture_live_route(il, I.ridx, I.rw, st, stage_err)) return;
+#endif
         if (m_->d_usage) elastic_count_route(I.ridx, N * c.top_k, il, c.n_exp, m_->d_usage, st);   // Q4-ELASTIC: the usage of the experts, counted on the device
         if (opt.profile) sec("router_shared");
         if (m_->stager && !m_->stager->stage(il, N * c.top_k, I.ridx, st, stage_err) && stage_err.empty()) stage_err = "expert staging failed";   // the SSD tier: the selected experts become addressable

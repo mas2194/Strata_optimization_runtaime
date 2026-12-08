@@ -14,15 +14,27 @@ def main() -> int:
     terminal = Path(__file__).resolve().parents[1]
     repo = terminal.parent
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--engine", type=Path, default=terminal / "engine/q4-opt-local/strata-q4-lite")
+    parser.add_argument("--engine", type=Path)
     parser.add_argument("--data-dir", type=Path, default=Path.home() / "GitHub/Strata-data")
     parser.add_argument("--mode", choices=("stock", "cost"), default="cost")
+    parser.add_argument("--policy", choices=("strata_original", "greedy", "milp", "mpc", "hybrid"))
+    parser.add_argument("--trace", type=Path)
+    parser.add_argument("--layer-profile", type=Path)
+    parser.add_argument("--memory-auto", action="store_true")
+    parser.add_argument("--draft-adapt", action="store_true")
+    parser.add_argument("--mtp-file", type=Path)
     parser.add_argument("--port", type=int, default=18095)
     parser.add_argument("--vram-reserve", type=int, default=2048, metavar="MiB")
     args = parser.parse_args()
     if not 1024 <= args.port <= 65535 or args.vram_reserve < 0:
         parser.error("port must be 1024..65535 and VRAM reserve must be nonnegative")
-    exe = args.engine.expanduser().resolve()
+    if args.trace and not args.policy:
+        parser.error("--trace requires --policy")
+    if args.policy and (args.draft_adapt or args.mtp_file):
+        parser.error("--policy currently requires plain decode, without MTP")
+    new_mode = args.policy or args.memory_auto or args.draft_adapt or args.mtp_file or args.layer_profile
+    default = terminal / "engine" / ("q4-opt-live" if new_mode else "q4-opt-local") / "strata-q4-lite"
+    exe = (args.engine or default).expanduser().resolve()
     data = args.data_dir.expanduser().resolve()
     models = data / "models/qwen4-35b-a3b"
     model = models / "Qwen4-35B-A3B-Compact.strata"
@@ -33,19 +45,47 @@ def main() -> int:
             parser.error(f"missing local file: {needed}")
     if not os.access(exe, os.X_OK):
         parser.error(f"not executable: {exe}")
+    mtp_file = args.mtp_file
+    if (args.draft_adapt or args.memory_auto) and mtp_file is None and not args.policy:
+        bundled_mtp = exe.parent / "Qwen4-35B-A3B-MTP.strata"
+        if bundled_mtp.is_file():
+            mtp_file = bundled_mtp
+    if args.draft_adapt and mtp_file is None:
+        parser.error("--draft-adapt needs a verified local --mtp-file")
+    if mtp_file is not None:
+        mtp_file = mtp_file.expanduser().resolve()
+        if not mtp_file.is_file():
+            parser.error(f"missing MTP file: {mtp_file}")
+    engine_args = ["--model", str(model), "--ple-gguf", str(ple), "--max-ctx", "4096",
+                   "--device", "0", "--vram-reserve", str(args.vram_reserve),
+                   "--opt-placement", "stock" if new_mode else args.mode]
+    if args.policy:
+        engine_args += ["--opt-policy", args.policy]
+    if args.trace:
+        engine_args += ["--opt-trace-out", str(args.trace.expanduser().resolve())]
+    if args.layer_profile:
+        layer_profile = args.layer_profile.expanduser().resolve()
+        if not layer_profile.is_file():
+            parser.error(f"missing route trace: {layer_profile}")
+        engine_args += ["--opt-layer-profile", str(layer_profile)]
+    if args.memory_auto:
+        engine_args.append("--opt-memory-auto")
+    if args.draft_adapt:
+        engine_args.append("--opt-draft-adapt")
+    if mtp_file is not None:
+        engine_args += ["--mtp", str(mtp_file), "--spec", "3"]
     server = terminal / "serve/server.py"
     config = {
         "exe": str(exe), "arch": "qwen4exp_q4_lite", "backend": "cuda",
         "tokenizer": str(tokenizer), "model_name": "qwen4-35b-a3b-compact",
-        "args": ["--model", str(model), "--ple-gguf", str(ple), "--max-ctx", "4096",
-                 "--device", "0", "--vram-reserve", str(args.vram_reserve),
-                 "--opt-placement", args.mode],
+        "args": engine_args,
         "host": "127.0.0.1", "port": args.port, "open_browser": False,
-        "parallel": 1, "qwen4_mtp": False, "thinking": False,
+        "parallel": 1, "qwen4_mtp": str(mtp_file) if mtp_file else False, "qwen4_mtp_mode": "on" if mtp_file else "off", "thinking": False,
     }
+    label = args.policy or ("auto-memory" if args.memory_auto else "draft-adapt" if args.draft_adapt else args.mode)
     with tempfile.TemporaryDirectory(prefix="strata-q4-opt-") as temp:
         root = Path(temp)
-        log = exe.parent / f"engine-{args.mode}-{args.port}.log"
+        log = exe.parent / f"engine-{label}-{args.port}.log"
         config["log"] = str(log)
         config_path = root / "run.json"
         config_path.write_text(json.dumps(config), encoding="utf-8")
@@ -54,7 +94,7 @@ def main() -> int:
         libs = exe.parent / "lib"
         if libs.is_dir():
             env["LD_LIBRARY_PATH"] = os.pathsep.join(filter(None, (str(libs), env.get("LD_LIBRARY_PATH", ""))))
-        print(f"Q4 Lite {args.mode}: http://127.0.0.1:{args.port}/  engine log: {log}", flush=True)
+        print(f"Q4 Lite {label}: http://127.0.0.1:{args.port}/  engine log: {log}", flush=True)
         p = subprocess.Popen(
             [sys.executable, "-u", str(server), "--engine", "strata", "--config", str(config_path),
              "--host", "127.0.0.1", "--port", str(args.port), "--no-api-key", "--offline"],
