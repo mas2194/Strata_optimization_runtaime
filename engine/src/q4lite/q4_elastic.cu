@@ -1716,6 +1716,63 @@ bool ElasticExperts::run_live_policy(cudaStream_t s, std::string& err) {
                          << ",\"actual_ram_prefetch\":" << I.live_ram_prefetch - old_pf << "}\n";
         }
     }
+    // Supplement per-layer policy swaps with global cross-layer hot-expert promotion
+    // (using all-token d_usage scores and async live_dma swaps) so VRAM hit rate never trails main.
+    if (I.track_on && I.swaps_per_round > 0 && I.tokens_seen >= 16) {
+        const size_t n_tot = static_cast<size_t>(I.n_exp_total);
+        std::map<uint32_t, std::pair<std::vector<uint32_t>, std::vector<uint32_t>>> cls;
+        for (size_t k = 0; k < n_tot; ++k) {
+            if (!I.is_ssd.empty() && I.is_ssd[k]) continue;
+            const uint32_t sz = static_cast<uint32_t>(I.m->experts[k].body_bytes);
+            if (I.end[k] <= cap) cls[sz].first.push_back(static_cast<uint32_t>(k));
+            else if (can_admit(k)) cls[sz].second.push_back(static_cast<uint32_t>(k));
+        }
+        int g_done = 0;
+        for (auto& kv : cls) {
+            auto& card = kv.second.first;
+            auto& host = kv.second.second;
+            if (card.empty() || host.empty()) continue;
+            std::sort(card.begin(), card.end(), [&](uint32_t a, uint32_t b) { return I.score[a] < I.score[b]; });
+            std::sort(host.begin(), host.end(), [&](uint32_t a, uint32_t b) { return I.score[a] > I.score[b]; });
+            for (size_t i = 0; i < card.size() && i < host.size() && g_done < I.swaps_per_round; ++i) {
+                const uint32_t A = card[i], B = host[i];
+                if (!(I.score[B] >= 1.0f && I.score[B] > I.score[A] * 1.5f + 0.5f)) break;
+                const size_t sz = static_cast<size_t>(kv.first);
+                cudaError_t e = cudaSuccess;
+                if (I.live_dma) {
+                    if (!swap_dma_fenced) {
+                        e = cudaEventRecord(I.live_swap_ready, s);
+                        if (e == cudaSuccess) e = cudaStreamWaitEvent(I.live_dma, I.live_swap_ready, 0);
+                        swap_dma_fenced = (e == cudaSuccess);
+                    }
+                    auto* temp = I.live_gpu_stage + I.live_dma_ready.size() * I.live_slab_stride;
+                    auto* gpu = I.range.base() + I.off[A];
+                    auto* hptr = I.ap(I.off[B]);
+                    if (e == cudaSuccess) e = cudaMemcpyAsync(temp, gpu, sz, cudaMemcpyDeviceToDevice, I.live_dma);
+                    if (e == cudaSuccess) e = cudaMemcpyAsync(gpu, hptr, sz, cudaMemcpyHostToDevice, I.live_dma);
+                    if (e == cudaSuccess) e = cudaMemcpyAsync(hptr, temp, sz, cudaMemcpyDeviceToHost, I.live_dma);
+                    if (e == cudaSuccess) ++I.live_zero_host_swaps;
+                } else {
+                    if (!swap_dma_fenced) {
+                        e = cudaStreamSynchronize(s);
+                        swap_dma_fenced = (e == cudaSuccess);
+                    }
+                    if (e == cudaSuccess) {
+                        std::memcpy(I.swap_stage, I.ap(I.off[B]), sz);
+                        e = cudaMemcpy(I.ap(I.off[B]), I.range.base() + I.off[A], sz, cudaMemcpyDeviceToHost);
+                        if (e == cudaSuccess) e = cudaMemcpy(I.range.base() + I.off[A], I.swap_stage, sz, cudaMemcpyHostToDevice);
+                    }
+                }
+                if (e != cudaSuccess) { err = cu_msg(e, "opt-live global expert swap"); return false; }
+                std::swap(I.off[A], I.off[B]);
+                std::swap(I.end[A], I.end[B]);
+                ++I.swaps;
+                ++I.live_swaps;
+                ++g_done;
+                changed = true;
+            }
+        }
+    }
     I.live_has_active_dispatch = I.live_dma &&
         std::any_of(I.live_layer_active.begin(), I.live_layer_active.end(), [](uint8_t v) { return v != 0; });
     if (changed) {

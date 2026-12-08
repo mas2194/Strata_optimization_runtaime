@@ -32,11 +32,11 @@ SpeculativeDecision SpeculativeController::recommend(const RuntimeState& state,
         const double expected_tokens =
             (p > 0.999) ? static_cast<double>(L + 1)
                         : (1.0 - std::pow(p, static_cast<double>(L + 1))) / (1.0 - p);
-        // 検証バッチ増によるExpertユニーク数増加・コスト増（ヒット率が低いほどペナルティ大）
-        const double miss_penalty = (1.0 - base_hit) * (0.28 * static_cast<double>(L));
-        const double gpu_scale = 1.0 + 0.08 * static_cast<double>(L);
+        // 検証バッチ増によるExpertユニーク数増加・コスト増（Q4 Liteのバッチ検証はメモリ帯域律速のため増分は小さい）
+        const double miss_penalty = (1.0 - base_hit) * (0.14 * static_cast<double>(L));
+        const double gpu_scale = 1.0 + 0.035 * static_cast<double>(L);
         const double rel_cost = gpu_scale + miss_penalty +
-                                (cost.gpu_kernel_launch_us / 1000.0) * 0.1 * static_cast<double>(L);
+                                (cost.gpu_kernel_launch_us / 1000.0) * 0.05 * static_cast<double>(L);
         const double throughput_score = expected_tokens / rel_cost;
         if (throughput_score > best_score) {
             best_score = throughput_score;
