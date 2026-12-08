@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(strata_opt_runtime VERSION 0.3.0 LANGUAGES CXX)
+project(strata_opt_runtime VERSION 0.4.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -17,6 +17,11 @@ add_library(strata_opt_runtime STATIC
     src/core/strata_bridge.cpp
     src/core/strata_engine_hooks.cpp
     src/core/runtime_backend.cpp
+    src/core/async_transfer_dag.cpp
+    src/core/layer_cache_allocator.cpp
+    src/core/unified_memory_arbiter.cpp
+    src/core/ssd_prefetch_gate.cpp
+    src/core/numerical_parity_guard.cpp
     src/policies/policy_factory.cpp
     src/policies/strata_original_policy.cpp
     src/policies/greedy_policy.cpp
@@ -62,4 +67,8 @@ if(STRATA_OPT_BUILD_TESTS)
     add_executable(test_phase78_backend tests/test_phase78_backend.cpp)
     target_link_libraries(test_phase78_backend PRIVATE strata_opt_runtime)
     add_test(NAME test_phase78_backend COMMAND test_phase78_backend)
+
+    add_executable(test_co_optimization tests/test_co_optimization.cpp)
+    target_link_libraries(test_co_optimization PRIVATE strata_opt_runtime)
+    add_test(NAME test_co_optimization COMMAND test_co_optimization)
 endif()
