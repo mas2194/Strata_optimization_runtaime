@@ -1114,6 +1114,9 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
 #ifdef Q4LITE_HAVE_OPT_PLACEMENT
     auto* live_tracker = (N == 1 || I.win_req) ? dynamic_cast<ElasticExperts*>(m_->tracker) : nullptr;
     if (live_tracker && !live_tracker->live_policy_enabled()) live_tracker = nullptr;
+    const bool live_eager = live_tracker && live_tracker->needs_eager_step();
+#else
+    constexpr bool live_eager = false;
 #endif
     auto ensure_cpu_moe = [&]() {
         if (I.cpu_moe_tried) return;
@@ -1616,7 +1619,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
     // STRATA_Q4_D_PLE (default on, =0 off) (decode graph, one token): the PLE rows are only ISSUED here (the SSD reads run on the reader's thread) and collected just before the segment that holds the PLE layer, so the
     // GPU runs embed + the layers before it meanwhile (PleTable::issue / collect; the rows and their decode are the ones gather_batch returns)
     static const bool ple_overlap = [] { const char* e = std::getenv("STRATA_Q4_D_PLE"); return !(e && e[0] == '0'); }();
-    const bool ple_split = ple_overlap && !(I.halo == 2 && m_->ple_seed_rows > 0) && I.ple && I.has_ple && N == 1 && n_logits <= 1 && !embd_in && I.graphs && !I.batch && !I.seg && !opt.capture && !opt.profile && !m_->stager && !I.win_req && !I.tree_req && !I.loop;
+    const bool ple_split = ple_overlap && !(I.halo == 2 && m_->ple_seed_rows > 0) && I.ple && I.has_ple && N == 1 && n_logits <= 1 && !embd_in && I.graphs && !live_eager && !I.batch && !I.seg && !opt.capture && !opt.profile && !m_->stager && !I.win_req && !I.tree_req && !I.loop;
     bool ple_collected = !ple_split;
     if (I.ple && I.has_ple && !(I.tree_req && !I.tree_h_ids)) {
         bool pok = true;
@@ -1684,7 +1687,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             if (opt.profile) sec("tree_draft");
             return true;
         };
-        const bool use_tree_graphs = I.graphs && !opt.profile;
+        const bool use_tree_graphs = I.graphs && !opt.profile && !live_eager;
         const uint64_t tkey = (static_cast<uint64_t>(I.tree_tag) << 8) | static_cast<uint64_t>(N) | (use_vhead_bp ? 0x10000ull : 0ull);
         bool ok = true;
         if (!is_cond) {
@@ -1865,7 +1868,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             if (e != cudaSuccess) { err = std::string("window graph instantiate: ") + cudaGetErrorString(e); return false; }
             return true;
         };
-        const bool use_win_graphs = I.graphs && !opt.profile;
+        const bool use_win_graphs = I.graphs && !opt.profile && !live_eager;
         bool ok = true;
         if (I.win_sample) {
             if (I.win_stateS[N] == 0 || !use_win_graphs) {
@@ -1906,7 +1909,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         I.win_mode = false; g_win_gemv = false; g_win_dev = -1;
         return ok;
     }
-    const bool graphs = I.graphs && !embd_in && !I.batch && N == 1 && n_logits <= 1 && !opt.capture && !opt.profile && !m_->stager;   // the SSD tier syncs the stream at every MoE layer
+    const bool graphs = I.graphs && !embd_in && !I.batch && N == 1 && n_logits <= 1 && !opt.capture && !opt.profile && !m_->stager && !live_eager;   // the SSD tier syncs the stream at every MoE layer
     if (graphs) {
         // ---- decode with CUDA graphs: the GDN / MoE / hyper-connection work between two eager points (the PLE gather, an attention mixer) is one captured graph
         if (I.gdn_pos_dirty || !I.graph_ready) { I.mix->sync_gdn_pos(pos_); I.gdn_pos_dirty = false; }

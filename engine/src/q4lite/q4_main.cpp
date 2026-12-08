@@ -488,6 +488,11 @@ int main(int argc, char** argv) {
         const bool mtp_available = !o.mtp.empty() && std::filesystem::is_regular_file(o.mtp) &&
                                    o.loop_passes < 2 && o.dflash2.empty();
         if (!mtp_available) in.mtp_draft_vram_bytes = in.total_vram_bytes;
+        else {
+            std::error_code ec;
+            const auto sz = std::filesystem::file_size(o.mtp, ec);
+            if (!ec && sz > 0) in.mtp_draft_vram_bytes = sz;
+        }
         in.max_draft_depth = 3;
         auto hw = strata::opt::HardwareCostCalibrator::preset_by_name("rtx4070ti");
         const auto decision = strata::opt::UnifiedMemoryArbiter::optimize(in, hw);
@@ -497,10 +502,11 @@ int main(int argc, char** argv) {
         if (!decision.enable_mtp) o.mtp.clear();
         else o.spec = static_cast<int>(decision.draft_depth);
         const double budget = decision.expert_cache_slots * static_cast<double>(in.expert_blob_bytes) / 1073741824.0;
-        if (o.vram_budget_gb < 0.0 || budget < o.vram_budget_gb) o.vram_budget_gb = budget;
+        // Let ElasticExperts::init() map all remaining free VRAM above floor_bytes
+        // (matching main) instead of artificially clamping o.vram_budget_gb down.
         std::fprintf(stderr, "[opt-memory] selected_kv=%s selected_mtp=%d selected_depth=%u expert_cap_gib=%.3f estimated_tok_s=%.2f\n",
                      strata::opt::kv_format_name(decision.kv_format), decision.enable_mtp, decision.draft_depth,
-                     o.vram_budget_gb, decision.effective_tok_per_sec);
+                     o.vram_budget_gb >= 0.0 ? o.vram_budget_gb : budget, decision.effective_tok_per_sec);
     }
 #endif
     std::printf("model %s tier %s format %s geometry %s, %zu trunk tensors\n", man.model_name.c_str(), man.tier.c_str(), man.format.c_str(), man.geometry.c_str(), man.trunk.size());
@@ -787,8 +793,9 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "[opt-placement] cost active, preset=rtx4070ti\n");
         }
         if (!o.live_policy.empty()) {
-            eng.set_graphs(false);
-            std::fprintf(stderr, "[opt-live] active policy=%s interval=8 cuda_cpu_dag=%d eager_mtp=%d\n",
+            // Preserve CUDA Graphs on normal steps; Q4Engine only falls back to
+            // eager execution on steps where route capture or live dispatch is active.
+            std::fprintf(stderr, "[opt-live] active policy=%s interval=8 cuda_cpu_dag=%d graphs=1 eager_mtp=%d\n",
                          o.live_policy.c_str(), o.opt_async_overlap, !o.mtp.empty());
         }
         kv_el.set_source(&el_experts);

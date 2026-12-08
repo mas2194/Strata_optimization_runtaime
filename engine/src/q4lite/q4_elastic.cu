@@ -9,7 +9,12 @@
 #include "strata/opt/unified_memory_arbiter.hpp"
 #include "q4_moe.hpp"
 #include "q4_moe_cpu.hpp"
-#include <future>
+#include "q4_moe_cpu_rdna23.hpp"
+#include <atomic>
+#include <condition_variable>
+#include <functional>
+#include <mutex>
+#include <thread>
 #include "strata/opt/hardware_cost_model.hpp"
 #include "strata/opt/prefetch_controller.hpp"
 #include "strata/opt/ssd_prefetch_gate.hpp"
@@ -169,11 +174,83 @@ struct ElasticExperts::Impl {
     uint64_t live_unapplied = 0, live_cpu_requested = 0, live_pcie_requested = 0;
     double live_solver_us = 0.0, live_copy_us = 0.0;
     static constexpr int dispatch_max_rows = 4;
+    struct LiveCpuPool {
+        std::mutex mtx;
+        std::condition_variable cv, done_cv;
+        std::vector<std::thread> threads;
+        std::function<void(size_t)> fn;
+        uint64_t gen = 0;
+        size_t active = 0, done = 0;
+        bool running = false, stop = false;
+        ~LiveCpuPool() { shutdown(); }
+        void ensure_started(size_t n) {
+            if (threads.size() >= n) return;
+            const size_t cur = threads.size();
+            for (size_t tid = cur; tid < n; ++tid) {
+                threads.emplace_back([this, tid] {
+                    uint64_t seen = 0;
+                    for (;;) {
+                        std::unique_lock<std::mutex> lk(mtx);
+                        cv.wait(lk, [&] { return stop || gen != seen; });
+                        if (stop) return;
+                        seen = gen;
+                        const bool run = tid < active;
+                        auto job = run ? fn : std::function<void(size_t)>{};
+                        lk.unlock();
+                        if (run && job) job(tid);
+                        if (run) {
+                            std::lock_guard<std::mutex> dlk(mtx);
+                            if (++done == active) {
+                                running = false;
+                                done_cv.notify_one();
+                            }
+                        }
+                    }
+                });
+            }
+        }
+        void submit(size_t n_workers, std::function<void(size_t)> job) {
+            if (n_workers == 0) return;
+            ensure_started(n_workers);
+            {
+                std::lock_guard<std::mutex> lk(mtx);
+                fn = std::move(job);
+                active = n_workers;
+                done = 0;
+                running = true;
+                ++gen;
+            }
+            cv.notify_all();
+        }
+        void wait() {
+            std::unique_lock<std::mutex> lk(mtx);
+            done_cv.wait(lk, [&] { return !running; });
+        }
+        void shutdown() {
+            wait();
+            {
+                std::lock_guard<std::mutex> lk(mtx);
+                stop = true;
+            }
+            cv.notify_all();
+            for (auto& t : threads) if (t.joinable()) t.join();
+            threads.clear();
+            stop = false;
+        }
+    };
+    LiveCpuPool live_cpu_pool;
+    std::unique_ptr<cpu::Rdna23CpuMoePool> live_avx512_pool;
+    std::vector<cpu::ExpertSlab> live_avx512_slabs;
+    std::vector<uint8_t> live_avx512_mask;
+    std::vector<int> live_avx512_missed;
     std::vector<uint8_t> live_dest;
+    std::vector<uint8_t> live_layer_active;
+    bool live_has_active_dispatch = false;
     std::vector<uint16_t> live_workers;
     std::vector<cudaEvent_t> live_dma_ready;
     cudaStream_t live_dma = nullptr;
     cudaEvent_t live_swap_ready = nullptr;
+    cudaEvent_t live_capture_ready = nullptr;
     std::unique_ptr<opt::HardwareCostCalibrator> live_calibrator;
     cudaEvent_t live_dma_begin = nullptr, live_dma_end = nullptr;
     uint32_t live_pending_dma = 0;
@@ -206,8 +283,8 @@ struct ElasticExperts::Impl {
 
     uint64_t prefix_bytes(int64_t mapped, uint64_t G) const { return std::min<uint64_t>(total, static_cast<uint64_t>(mapped) * G); }
 
-    // writes the table from the current prefix and uploads it
-    bool publish(uint64_t prefix, std::string& err) {
+    // writes the table from the current prefix and uploads it (optionally async on stream)
+    bool publish(uint64_t prefix, std::string& err, cudaStream_t async_stream = nullptr) {
         const uint8_t* vbase = range.base();
         for (int64_t k = 0; k < n_exp_total; ++k) {
             const size_t z = static_cast<size_t>(k);
@@ -216,7 +293,9 @@ struct ElasticExperts::Impl {
             else if (uint8_t* ep = evict_ptr_for(off[z], end[z])) h_tab[z] = ep;
             else h_tab[z] = ap_dev(off[z]);
         }
-        cudaError_t e = cudaMemcpy(d_tab, h_tab, static_cast<size_t>(n_exp_total) * sizeof(void*), cudaMemcpyHostToDevice);
+        cudaError_t e = async_stream
+            ? cudaMemcpyAsync(d_tab, h_tab, static_cast<size_t>(n_exp_total) * sizeof(void*), cudaMemcpyHostToDevice, async_stream)
+            : cudaMemcpy(d_tab, h_tab, static_cast<size_t>(n_exp_total) * sizeof(void*), cudaMemcpyHostToDevice);
         if (e != cudaSuccess) { err = cu_msg(e, "slab table upload"); return false; }
         int nv = 0;
         uint64_t bv = 0;
@@ -274,17 +353,26 @@ bool ElasticExperts::Impl::probe_live_cost(cudaStream_t s, std::string& err) {
     uint64_t cpu_bytes=0;
     double cpu_us=0, launch_us=0, before=0, after=0;
     size_t held=0;
+    live_cpu_pool.ensure_started(1);
     for (size_t k=0; k<host.size(); ++k) {
         const int i=host[k];
         const auto& e=m->experts[i];
+        double dt=0.0;
         const auto at=Clock::now();
-        auto task=std::async(std::launch::async,[&] {
+        live_cpu_pool.submit(1, [&](size_t) {
             const auto start=Clock::now();
-            cpu::expert_forward({h_tab[i],e.gu_code,e.dn_code,static_cast<uint32_t>(e.dn_off)},
-                                D,F,x.data(),0.0f,false,false,y.data());
-            return us(start);
+            if (live_avx512_pool) {
+                cpu::ExpertSlab slab{h_tab[i],e.gu_code,e.dn_code,static_cast<uint32_t>(e.dn_off)};
+                int ridx_one = 0, missed_one = 0;
+                live_avx512_pool->run_layer(&slab, 1, &ridx_one, 1, 1, D, F, x.data(), y.data(), &missed_one);
+            } else {
+                cpu::expert_forward({h_tab[i],e.gu_code,e.dn_code,static_cast<uint32_t>(e.dn_off)},
+                                    D,F,x.data(),0.0f,false,false,y.data());
+            }
+            dt = us(start);
         });
-        const double dt=task.get(), setup=std::max(0.0,us(at)-dt);
+        live_cpu_pool.wait();
+        const double setup=std::max(0.0,us(at)-dt);
         if (k < std::min<size_t>(3,host.size())) {
             cpu_bytes+=e.body_bytes; cpu_us+=dt; launch_us+=setup;
             live_calibrator->observe_q4_cpu(cpu_bytes,cpu_us,true);
@@ -317,7 +405,7 @@ bool ElasticExperts::Impl::probe_live_cost(cudaStream_t s, std::string& err) {
     if (rc==cudaSuccess) rc=cudaStreamSynchronize(s);
     if (rc!=cudaSuccess) {err=cu_msg(rc,"opt probe inputs");return false;}
     double sync_us=0;
-    for(int i=0;i<5;++i) {
+    for(int i=0;i<3;++i) {
         const auto start=Clock::now();
         rc=cudaMemcpyAsync(live_dispatch_ids,buf.ids,K*sizeof(int),cudaMemcpyDeviceToHost,s);
         if(rc==cudaSuccess) rc=cudaMemcpyAsync(live_dispatch_xr,buf.f,D*sizeof(float),cudaMemcpyDeviceToHost,s);
@@ -380,15 +468,15 @@ bool ElasticExperts::Impl::probe_live_cost(cudaStream_t s, std::string& err) {
         },dt);
     };
     double mapped=0,resident=0,separate=0;
-    for(int i=0;i<5;++i) {
+    for(int i=0;i<3;++i) {
         double v=0,g=0,u=0;
         if(!gpu_time(d_tab,false,v)||!gpu_time(live_d_tab,false,g)||!gpu_time(live_d_tab,true,u)) return false;
-        if(i) {mapped+=v/4;resident+=g/4;separate+=u/4;}
+        if(i) {mapped+=v/2;resident+=g/2;separate+=u/2;}
     }
     c.q4_gpu_batch_us_per_pair=std::max(0.1,resident/K);
     c.q4_mapped_us_per_mb=std::max(0.0,mapped-resident)/(bytes/1e6);
     c.gpu_kernel_launch_us=std::max(c.q4_gpu_batch_us_per_pair,separate/K);
-    c.q4_route_and_submit_us=sync_us/4+8.0; // minimum post-router host setup beyond the measured readback
+    c.q4_route_and_submit_us=sync_us/2+8.0; // minimum post-router host setup beyond the measured readback
     // Mixed GPU/host routing is not linear: the GPU sees different PCIe
     // overlap and tail latency for 1/4, 1/2 and all-host top-k. Fit the
     // measured monotone piecewise curve without touching the model table.
@@ -496,6 +584,9 @@ void ElasticExperts::release() {
     if (p_->live_dma_end) { cudaEventDestroy(p_->live_dma_end); p_->live_dma_end = nullptr; }
     for (auto ev : p_->live_dma_ready) if (ev) cudaEventDestroy(ev);
     p_->live_dma_ready.clear();
+    p_->live_cpu_pool.shutdown();
+    p_->live_avx512_pool.reset();
+    if (p_->live_capture_ready) { cudaEventDestroy(p_->live_capture_ready); p_->live_capture_ready = nullptr; }
     if (p_->live_swap_ready) { cudaEventDestroy(p_->live_swap_ready); p_->live_swap_ready = nullptr; }
     if (p_->live_dma) { cudaStreamDestroy(p_->live_dma); p_->live_dma = nullptr; }
     if (p_->live_gpu_stage) { cudaFree(p_->live_gpu_stage); p_->live_gpu_stage = nullptr; }
@@ -844,10 +935,13 @@ bool ElasticExperts::init(const Q4File& f, GpuModel& model, const ElasticOptions
         I.live_recent.assign(n, 0.0f);
         const size_t count = static_cast<size_t>(I.live_top_k) * I.live_layers;
         if (cudaMallocHost(reinterpret_cast<void**>(&I.live_ids), count * sizeof(int)) != cudaSuccess ||
-            cudaMallocHost(reinterpret_cast<void**>(&I.live_weights), count * sizeof(float)) != cudaSuccess) {
+            cudaMallocHost(reinterpret_cast<void**>(&I.live_weights), count * sizeof(float)) != cudaSuccess ||
+            cudaEventCreateWithFlags(&I.live_capture_ready, cudaEventDisableTiming) != cudaSuccess) {
             err = "could not allocate pinned live route buffers";
             return false;
         }
+        I.live_layer_active.assign(I.live_layers, 0);
+        I.live_has_active_dispatch = false;
         if (opt.live_async_dispatch) {
             const size_t pairs = static_cast<size_t>(Impl::dispatch_max_rows) * I.live_top_k;
             I.live_dest.assign(n, 0);
@@ -871,6 +965,16 @@ bool ElasticExperts::init(const Q4File& f, GpuModel& model, const ElasticOptions
             for (auto& ev : I.live_dma_ready)
                 if (rc == cudaSuccess) rc = cudaEventCreateWithFlags(&ev, cudaEventDisableTiming);
             if (rc != cudaSuccess) { err = cu_msg(rc, "opt-live dispatcher buffers"); return false; }
+            if (cpu::rdna23_avx512_supported()) {
+                auto pool = std::make_unique<cpu::Rdna23CpuMoePool>();
+                if (pool->init(Impl::dispatch_max_rows, I.live_top_k, model.cfg.D, model.cfg.I_moe)) {
+                    I.live_avx512_pool = std::move(pool);
+                    I.live_avx512_slabs.resize(I.n_exp);
+                    I.live_avx512_mask.resize(I.n_exp);
+                    I.live_avx512_missed.resize(pairs);
+                }
+            }
+            if (I.live_calibrator && !I.live_cost_probed && !I.probe_live_cost(nullptr, err)) return false;
         }
         if (!opt.live_trace.empty()) {
             if (std::filesystem::exists(opt.live_trace)) { err = "--opt-trace-out already exists"; return false; }
@@ -1137,15 +1241,23 @@ bool ElasticExperts::live_policy_enabled() const {
 #endif
 }
 
+bool ElasticExperts::needs_eager_step() const {
+#ifdef Q4LITE_HAVE_OPT_PLACEMENT
+    return p_->live_policy != nullptr && (p_->live_capture || p_->live_has_active_dispatch);
+#else
+    return false;
+#endif
+}
+
 bool ElasticExperts::dispatch_live_layer(int layer, int N, const int* ids, const float* xr, float* gu,
                                          float* act, float* ye, cudaStream_t s, bool& handled, std::string& err) {
     handled = false;
 #ifdef Q4LITE_HAVE_OPT_PLACEMENT
     Impl& I = *p_;
-    if (!I.live_dma || N < 1 || N > Impl::dispatch_max_rows) return true;
+    if (!I.live_dma || !I.live_has_active_dispatch || layer < 0 || layer >= I.live_layers ||
+        !I.live_layer_active[layer] || N < 1 || N > Impl::dispatch_max_rows) return true;
     const int E = I.n_exp, K = I.live_top_k, D = I.m->cfg.D, F = I.m->cfg.I_moe;
     const int base = layer * E, P = N * K;
-    if (std::none_of(I.live_dest.begin()+base, I.live_dest.begin()+base+E, [](uint8_t v) { return v > 0; })) return true;
     auto rc = cudaMemcpyAsync(I.live_dispatch_ids, ids, P * sizeof(int), cudaMemcpyDeviceToHost, s);
     if (rc == cudaSuccess) rc = cudaMemcpyAsync(I.live_dispatch_xr, xr, N * D * sizeof(float), cudaMemcpyDeviceToHost, s);
     if (rc == cudaSuccess) rc = cudaStreamSynchronize(s);  // one fence for real router IDs and activation, not once per expert.
@@ -1244,24 +1356,43 @@ bool ElasticExperts::dispatch_live_layer(int layer, int N, const int* ids, const
         ++I.live_dag_layers;
         return true;
     }
-    // Run CPU-resident experts in parallel with the real CUDA work. Slabs
-    // are read in place from the pinned host tier; no ownership copy.
+    // Run CPU-resident experts in parallel with the real CUDA work using the
+    // persistent worker pool (or AVX-512 SIMD pool when supported); zero per-layer thread creation.
     std::array<double,8> work_us{};
     std::array<uint64_t,8> work_bytes{};
-    std::vector<std::future<void>> cpu_tasks;
-    for (size_t w=0; w<workers; ++w) {
-        cpu_tasks.push_back(std::async(std::launch::async, [&,w] {
-            const auto start = std::chrono::steady_clock::now();
-            for (size_t i=w; i<cpu_pairs.size(); i+=workers) {
-                const int j=cpu_pairs[i], k=idx(j);
-                const auto& d=I.m->experts[base+k];
-                cpu::ExpertSlab slab{I.h_tab[base+k], d.gu_code, d.dn_code, static_cast<uint32_t>(d.dn_off)};
-                cpu::expert_forward(slab, D, F, I.live_dispatch_xr + (j/K)*D, 0.0f, false,
-                                    false, I.live_dispatch_ye + j*D);
-                work_bytes[w] += d.body_bytes;
+    if (!cpu_pairs.empty()) {
+        if (I.live_avx512_pool) {
+            std::fill(I.live_avx512_mask.begin(), I.live_avx512_mask.end(), uint8_t{0});
+            uint64_t total_cpu_bytes = 0;
+            for (int j : cpu_pairs) {
+                const int k = idx(j);
+                const auto& d = I.m->experts[base+k];
+                I.live_avx512_slabs[k] = {I.h_tab[base+k], d.gu_code, d.dn_code, static_cast<uint32_t>(d.dn_off)};
+                I.live_avx512_mask[k] = 1;
+                total_cpu_bytes += d.body_bytes;
             }
-            work_us[w] = std::chrono::duration<double,std::micro>(std::chrono::steady_clock::now()-start).count();
-        }));
+            I.live_cpu_pool.submit(1, [&, total_cpu_bytes](size_t) {
+                const auto start = std::chrono::steady_clock::now();
+                I.live_avx512_pool->run_layer(I.live_avx512_slabs.data(), E, I.live_dispatch_ids, N, K, D, F,
+                                              I.live_dispatch_xr, I.live_dispatch_ye, I.live_avx512_missed.data(),
+                                              I.live_avx512_mask.data());
+                work_us[0] = std::chrono::duration<double,std::micro>(std::chrono::steady_clock::now()-start).count();
+                work_bytes[0] = total_cpu_bytes;
+            });
+        } else {
+            I.live_cpu_pool.submit(workers, [&](size_t w) {
+                const auto start = std::chrono::steady_clock::now();
+                for (size_t i=w; i<cpu_pairs.size(); i+=workers) {
+                    const int j=cpu_pairs[i], k=idx(j);
+                    const auto& d=I.m->experts[base+k];
+                    cpu::ExpertSlab slab{I.h_tab[base+k], d.gu_code, d.dn_code, static_cast<uint32_t>(d.dn_off)};
+                    cpu::expert_forward(slab, D, F, I.live_dispatch_xr + (j/K)*D, 0.0f, false,
+                                        false, I.live_dispatch_ye + j*D);
+                    work_bytes[w] += d.body_bytes;
+                }
+                work_us[w] = std::chrono::duration<double,std::micro>(std::chrono::steady_clock::now()-start).count();
+            });
+        }
     }
     for (const int j : cpu_pairs) {
         const opt::ExpertKey key{static_cast<uint16_t>(layer),static_cast<uint16_t>(idx(j))};
@@ -1296,7 +1427,7 @@ bool ElasticExperts::dispatch_live_layer(int layer, int N, const int* ids, const
         gpu::moe_act(I.m->d_sec4,I.m->d_experts,base,ids+j,gu+j*2*F,1,1,F,0.0f,false,act+j*F,false,s,I.live_d_tab);
         gpu::moe_dn(I.m->d_sec4,I.m->d_experts,base,ids+j,1,1,E,D,F,act+j*F,false,ye+j*D,s,I.live_d_tab);
     }
-    for (auto& task : cpu_tasks) task.get();
+    if (!cpu_pairs.empty()) I.live_cpu_pool.wait();
     if (I.live_calibrator && !cpu_pairs.empty()) {
         I.live_calibrator->observe_q4_cpu(std::accumulate(work_bytes.begin(),work_bytes.end(),uint64_t{0}),
                                          std::accumulate(work_us.begin(),work_us.end(),0.0));
@@ -1331,6 +1462,8 @@ bool ElasticExperts::capture_live_route(int layer, const int* ids, const float* 
     auto rc = cudaMemcpyAsync(I.live_ids + offset, ids, I.live_top_k * sizeof(int), cudaMemcpyDeviceToHost, s);
     if (rc == cudaSuccess)
         rc = cudaMemcpyAsync(I.live_weights + offset, weights, I.live_top_k * sizeof(float), cudaMemcpyDeviceToHost, s);
+    if (rc == cudaSuccess && layer + 1 == I.live_layers && I.live_capture_ready)
+        rc = cudaEventRecord(I.live_capture_ready, s);
     if (rc != cudaSuccess) { err = cu_msg(rc, "opt-live routing copy"); return false; }
     I.live_complete = layer + 1 == I.live_layers;
 #else
@@ -1342,10 +1475,11 @@ bool ElasticExperts::capture_live_route(int layer, const int* ids, const float* 
 bool ElasticExperts::run_live_policy(cudaStream_t s, std::string& err) {
 #ifdef Q4LITE_HAVE_OPT_PLACEMENT
     Impl& I = *p_;
-    auto rc = cudaStreamSynchronize(s);
+    auto rc = I.live_capture_ready ? cudaEventSynchronize(I.live_capture_ready) : cudaStreamSynchronize(s);
     if (rc != cudaSuccess) { err = cu_msg(rc, "opt-live synchronize"); return false; }
     I.flush_live_measurements();
     if (I.live_calibrator && !I.live_cost_probed && !I.probe_live_cost(s, err)) return false;
+    bool swap_dma_fenced = false;
     const uint64_t prefix = I.prefix_bytes(mapped_, gran_);
     const uint64_t reserve = bw::elastic_on() ? std::min<uint64_t>(I.kv_reserve, prefix / 4) : I.kv_reserve;
     const uint64_t cap = prefix > reserve ? prefix - reserve : 0;
@@ -1401,12 +1535,56 @@ bool ElasticExperts::run_live_policy(cudaStream_t s, std::string& err) {
         I.live_native_plans += plan.native_host_fallback;
         if (I.live_dma) {
             std::fill_n(I.live_dest.begin()+base, E, uint8_t{0});
+            I.live_layer_active[l] = 0;
             I.live_workers[l] = std::clamp<uint32_t>(plan.recommended_pool_workers, 1, 8);
         }
+        bool allow_layer_dispatch = I.live_dma && (!I.live_calibrator || I.live_cost_probed) && !plan.native_host_fallback;
+        if (allow_layer_dispatch && I.live_cost.has_q4_measurements()) {
+            // Gate every policy (greedy/milp/hybrid/mpc) against the measured native GPU
+            // host-mapped cost before enabling per-layer D2H sync in dispatch_live_layer.
+            uint64_t host_bytes = 0, staged_bytes = 0, mapped_bytes = 0;
+            uint32_t gpu_cnt = 0, staged_cnt = 0, cpu_cnt = 0;
+            std::array<double,8> work{};
+            const uint32_t w = std::max<uint32_t>(1, I.live_workers[l]);
+            for (const auto& a : plan.assignments) {
+                if (!valid(a.key) || a.key.layer_id != layer) continue;
+                const size_t k = index(a.key);
+                const bool is_host = I.m->expert_in_vram[k] == 0 && I.h_tab[k];
+                const uint64_t b = I.m->experts[k].body_bytes;
+                if (is_host) host_bytes += b;
+                if (is_host && a.target == opt::ExecutionTarget::CPU_POOL) {
+                    work[cpu_cnt % w] += I.live_cost.estimate_cpu_pool_us(b, 1);
+                    ++cpu_cnt;
+                } else {
+                    ++gpu_cnt;
+                    if (is_host && a.target == opt::ExecutionTarget::GPU_PCIE_STREAM) {
+                        staged_bytes += b;
+                        ++staged_cnt;
+                    } else if (is_host) {
+                        mapped_bytes += b;
+                    }
+                }
+            }
+            if (cpu_cnt == 0 && staged_cnt == 0) {
+                allow_layer_dispatch = false;
+            } else {
+                const double native_us = I.live_cost.q4_layer_us(static_cast<uint32_t>(routed.size()), host_bytes);
+                const double alt_us = I.live_cost.q4_dispatched_layer_us(
+                    gpu_cnt, mapped_bytes, staged_bytes, staged_cnt, cpu_cnt,
+                    *std::max_element(work.begin(), work.end()));
+                if (native_us <= alt_us + 5.0) {
+                    allow_layer_dispatch = false;
+                    ++I.live_native_batch_fallbacks;
+                }
+            }
+        }
         for (const auto& a : plan.assignments) {
-            if (I.live_dma && (!I.live_calibrator || I.live_cost_probed) && valid(a.key) && a.key.layer_id == layer)
-                I.live_dest[index(a.key)] = a.target == opt::ExecutionTarget::CPU_POOL ? 2 :
-                                          a.target == opt::ExecutionTarget::GPU_PCIE_STREAM ? 1 : 0;
+            if (allow_layer_dispatch && valid(a.key) && a.key.layer_id == layer) {
+                const uint8_t d = a.target == opt::ExecutionTarget::CPU_POOL ? 2 :
+                                  a.target == opt::ExecutionTarget::GPU_PCIE_STREAM ? 1 : 0;
+                I.live_dest[index(a.key)] = d;
+                if (d > 0) I.live_layer_active[l] = 1;
+            }
             // Proposals are not execution counters. Report executed CPU and
             // staged GPU pairs separately on the actual dispatch path.
             I.live_cpu_requested += a.target == opt::ExecutionTarget::CPU_POOL;
@@ -1416,23 +1594,32 @@ bool ElasticExperts::run_live_policy(cudaStream_t s, std::string& err) {
         auto swap = [&](size_t A, size_t B, bool prefetch) {
             const size_t sz = I.m->experts[A].body_bytes;
             const auto t1 = std::chrono::steady_clock::now();
-            cudaError_t e;
+            cudaError_t e = cudaSuccess;
             if (I.live_dma) {
-                // Keep the cold slab in device scratch before overwriting its
-                // original slot. This avoids copying the hot slab on the CPU.
+                // Fence compute stream -> live_dma once per policy round on the GPU side,
+                // then queue all swaps FIFO on live_dma with zero host blocking.
+                if (!swap_dma_fenced) {
+                    e = cudaEventRecord(I.live_swap_ready, s);
+                    if (e == cudaSuccess) e = cudaStreamWaitEvent(I.live_dma, I.live_swap_ready, 0);
+                    swap_dma_fenced = (e == cudaSuccess);
+                }
                 auto* temp = I.live_gpu_stage + I.live_dma_ready.size() * I.live_slab_stride;
                 auto* gpu = I.range.base()+I.off[A];
                 auto* host = I.ap(I.off[B]);
-                e = cudaMemcpyAsync(temp, gpu, sz, cudaMemcpyDeviceToDevice, I.live_dma);
+                if (e == cudaSuccess) e = cudaMemcpyAsync(temp, gpu, sz, cudaMemcpyDeviceToDevice, I.live_dma);
                 if (e == cudaSuccess) e = cudaMemcpyAsync(gpu, host, sz, cudaMemcpyHostToDevice, I.live_dma);
                 if (e == cudaSuccess) e = cudaMemcpyAsync(host, temp, sz, cudaMemcpyDeviceToHost, I.live_dma);
-                if (e == cudaSuccess) e = cudaEventRecord(I.live_swap_ready, I.live_dma);
-                if (e == cudaSuccess) e = cudaEventSynchronize(I.live_swap_ready);
                 if (e == cudaSuccess) ++I.live_zero_host_swaps;
             } else {
-                std::memcpy(I.swap_stage, I.ap(I.off[B]), sz);
-                e = cudaMemcpy(I.ap(I.off[B]), I.range.base()+I.off[A], sz, cudaMemcpyDeviceToHost);
-                if (e == cudaSuccess) e = cudaMemcpy(I.range.base()+I.off[A], I.swap_stage, sz, cudaMemcpyHostToDevice);
+                if (!swap_dma_fenced) {
+                    e = cudaStreamSynchronize(s);
+                    swap_dma_fenced = (e == cudaSuccess);
+                }
+                if (e == cudaSuccess) {
+                    std::memcpy(I.swap_stage, I.ap(I.off[B]), sz);
+                    e = cudaMemcpy(I.ap(I.off[B]), I.range.base()+I.off[A], sz, cudaMemcpyDeviceToHost);
+                    if (e == cudaSuccess) e = cudaMemcpy(I.range.base()+I.off[A], I.swap_stage, sz, cudaMemcpyHostToDevice);
+                }
             }
             if (e != cudaSuccess) { err = cu_msg(e, "opt-live expert swap"); return false; }
             std::swap(I.off[A], I.off[B]); std::swap(I.end[A], I.end[B]);
@@ -1488,7 +1675,18 @@ bool ElasticExperts::run_live_policy(cudaStream_t s, std::string& err) {
                          << ",\"actual_ram_prefetch\":" << I.live_ram_prefetch - old_pf << "}\n";
         }
     }
-    if (changed && !I.publish(prefix, err)) return false;
+    I.live_has_active_dispatch = I.live_dma &&
+        std::any_of(I.live_layer_active.begin(), I.live_layer_active.end(), [](uint8_t v) { return v != 0; });
+    if (changed) {
+        if (I.live_dma) {
+            rc = cudaEventRecord(I.live_swap_ready, I.live_dma);
+            if (rc == cudaSuccess) rc = cudaStreamWaitEvent(s, I.live_swap_ready, 0);
+            if (rc != cudaSuccess) { err = cu_msg(rc, "opt-live swap fence"); return false; }
+            if (!I.publish(prefix, err, s)) return false;
+        } else {
+            if (!I.publish(prefix, err)) return false;
+        }
+    }
     // Use the existing disk ring and the branch's gate. This is real SSD IO
     // before the next step, not the hypothetical async-overlap backend.
     for (const auto& key : ssd_next) {

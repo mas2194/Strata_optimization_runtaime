@@ -79,6 +79,7 @@ public:
     bool tick(int n_tokens, cudaStream_t s, std::string& err) override;   // ExpertTracker
     bool wants_live_routes() const;
     bool live_policy_enabled() const;
+    bool needs_eager_step() const;
     bool dispatch_live_layer(int layer, int n, const int* ids, const float* xr, float* gu, float* act,
                              float* ye, cudaStream_t stream, bool& handled, std::string& err);
     bool capture_live_route(int layer, const int* ids, const float* weights, cudaStream_t stream, std::string& err);
